@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>Evolutionary Tree Spiral</title>
+  </head>
+  <body>
+    <canvas id="canvas"></canvas>
+
+    <div class="top-bar">
+      <div class="brand-card">
+        <div class="brand-title">
+          <span class="brand-dot"></span>
+          <span>Evolutionary Tree Spiral</span>
+          <span class="species-total-badge" id="speciesTotalBadge">54 species</span>
+        </div>
+        <div class="breadcrumbs" id="breadcrumbs"></div>
+      </div>
+
+      <div class="top-right">
+        <button id="lmStatusPill" class="lm-status-pill offline" title="Configure LM Studio">
+          <span class="lm-status-dot"></span>
+          <span class="lm-status-text" id="lmStatusText">LM Studio: Offline</span>
+        </button>
+
+        <div class="search-wrap">
+          <input
+            id="searchInput"
+            class="search-input"
+            type="text"
+            placeholder="Search species, genus, order, domain..."
+            autocomplete="off"
+          />
+          <div class="search-results" id="searchResults"></div>
+        </div>
+      </div>
+    </div>
+
+    <button id="reopenPanelBtn" class="icon-btn panel-reopen" title="Show Clade Info">i</button>
+
+    <aside class="details-panel" id="detailsPanel">
+      <div class="details-header">
+        <div>
+          <div class="details-rank" id="detailRank">ROOT</div>
+          <div class="details-sci" id="detailSci">LUCA</div>
+          <div class="details-common" id="detailCommon">Last Universal Common Ancestor</div>
+        </div>
+        <button class="icon-btn" id="closePanelBtn" title="Hide Panel">&times;</button>
+      </div>
+      <div class="details-body">
+        <div class="stat-row">
+          <div class="stat-box">
+            <div class="stat-label">Divergence</div>
+            <div class="stat-val" id="detailMya">~3,800 MYA</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Species Count</div>
+            <div class="stat-val" id="detailCount">54</div>
+          </div>
+        </div>
+        <div class="fact-box" id="detailFact"></div>
+        <div>
+          <div class="children-title" id="childrenTitle">Descendant Clades</div>
+          <div class="children-list" id="childrenList"></div>
+        </div>
+
+        <section class="ai-section" id="aiSection">
+          <div class="ai-section-header">
+            <span class="ai-section-title">LM Studio Evolutionary Insights</span>
+            <span class="ai-conn-badge offline" id="aiConnBadge">Offline</span>
+          </div>
+
+          <div class="ai-actions">
+            <button class="ai-btn" id="aiDeepDiveBtn" title="Stream evolutionary breakdown of selected clade">
+              Deep Dive
+            </button>
+            <button class="ai-btn" id="aiCompareBtn" title="Compare with another clade via MRCA">
+              Compare Clades
+            </button>
+            <button class="ai-btn ai-btn-lime" id="aiExpandBtn" title="Generate and persist 3-5 descendant species">
+              Expand Branch
+            </button>
+          </div>
+
+          <div class="ai-offline-banner hidden" id="aiOfflineBanner">
+            <span>LM Studio is offline. Spiral explorer works offline; start LM Studio or check endpoint to unlock AI actions.</span>
+            <div class="ai-offline-actions">
+              <button class="mini-btn" id="aiRetryConnBtn">Retry</button>
+              <button class="mini-btn" id="aiOpenSettingsBtn">Settings</button>
+            </div>
+          </div>
+
+          <div class="compare-picker hidden" id="comparePicker">
+            <div class="compare-picker-header">
+              <span>Compare <strong id="compareSourceName">LUCA</strong> with:</span>
+              <button class="mini-btn" id="compareCancelBtn">Close</button>
+            </div>
+            <input
+              id="compareSearchInput"
+              class="compare-search-input"
+              type="text"
+              placeholder="Type clade or species name..."
+              autocomplete="off"
+            />
+            <div class="compare-suggestions" id="compareSuggestions"></div>
+            <div class="mrca-card hidden" id="mrcaCard"></div>
+          </div>
+
+          <div class="ai-output-wrap hidden" id="aiOutputWrap">
+            <div class="ai-output-header">
+              <span class="ai-output-label" id="aiOutputLabel">Deep Dive</span>
+              <button class="mini-btn" id="aiClearOutputBtn">Clear</button>
+            </div>
+            <div class="ai-output" id="aiOutput"></div>
+          </div>
+        </section>
+      </div>
+    </aside>
+
+    <div class="legend-card" id="legendCard"></div>
+
+    <div class="controls-card">
+      <button class="icon-btn" id="zoomOutBtn" title="Zoom Out (-)">&minus;</button>
+      <div class="zoom-readout" id="zoomReadout">1.0&times;</div>
+      <button class="icon-btn" id="zoomInBtn" title="Zoom In (+)">+</button>
+      <button class="icon-btn" id="resetBtn" title="Reset to LUCA (Esc)">&#8962;</button>
+    </div>
+
+    <div class="modal-backdrop hidden" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+      <div class="modal-card">
+        <div class="modal-header">
+          <div>
+            <div class="modal-eyebrow">Local AI Backend</div>
+            <h2 class="modal-title" id="settingsModalTitle">LM Studio Settings</h2>
+          </div>
+          <button class="icon-btn" id="settingsCloseBtn" title="Close (Esc)">&times;</button>
+        </div>
+        <div class="modal-body">
+          <label class="field">
+            <span class="field-label">Endpoint URL</span>
+            <div class="field-row">
+              <input
+                id="settingsUrlInput"
+                class="text-input"
+                type="text"
+                placeholder="http://localhost:1234/v1"
+                spellcheck="false"
+              />
+              <button class="action-btn" id="settingsRefreshBtn">Refresh Models</button>
+            </div>
+          </label>
+
+          <label class="field">
+            <span class="field-label">Loaded Model</span>
+            <select id="settingsModelSelect" class="select-input">
+              <option value="">(No models loaded)</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <div class="field-label-row">
+              <span class="field-label">Temperature</span>
+              <span class="mono-val" id="settingsTempVal">0.40</span>
+            </div>
+            <input
+              id="settingsTempSlider"
+              class="range-input"
+              type="range"
+              min="0"
+              max="1.5"
+              step="0.05"
+              value="0.4"
+            />
+          </label>
+
+          <div class="settings-status" id="settingsStatusText">Checking connection...</div>
+        </div>
+        <div class="modal-footer">
+          <button class="action-btn secondary" id="settingsCancelBtn">Cancel</button>
+          <button class="action-btn primary" id="settingsSaveBtn">Save Settings</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="toast-container" id="toastContainer"></div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

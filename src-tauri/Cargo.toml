@@ -1,0 +1,21 @@
+[package]
+name = "evolutionary-tree-spiral"
+version = "1.0.0"
+description = "Evolutionary Tree Spiral Explorer with local LM Studio integration"
+authors = ["JAWBS"]
+edition = "2021"
+
+[lib]
+name = "evolutionary_tree_spiral_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+futures-util = "0.3"

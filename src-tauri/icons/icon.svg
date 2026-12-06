@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bgGrad" cx="50%" cy="50%" r="70%">
+      <stop offset="0%" stop-color="#141b2d"/>
+      <stop offset="100%" stop-color="#080a0f"/>
+    </radialGradient>
+    <radialGradient id="coreGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.7"/>
+      <stop offset="60%" stop-color="#a78bfa" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#a78bfa" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="armMain" x1="15%" y1="80%" x2="85%" y2="20%">
+      <stop offset="0%" stop-color="#a78bfa"/>
+      <stop offset="55%" stop-color="#84cc16"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>
+    <linearGradient id="armAmber" x1="50%" y1="50%" x2="18%" y2="22%">
+      <stop offset="0%" stop-color="#a78bfa"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+    <linearGradient id="armRose" x1="50%" y1="50%" x2="82%" y2="75%">
+      <stop offset="0%" stop-color="#a78bfa"/>
+      <stop offset="100%" stop-color="#fb7185"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#bgGrad)" stroke="#a78bfa" stroke-opacity="0.28" stroke-width="6"/>
+  <circle cx="256" cy="256" r="196" fill="none" stroke="#a78bfa" stroke-opacity="0.12" stroke-width="2" stroke-dasharray="6 10"/>
+  <circle cx="256" cy="256" r="134" fill="none" stroke="#84cc16" stroke-opacity="0.14" stroke-width="2"/>
+  <circle cx="256" cy="256" r="110" fill="url(#coreGlow)"/>
+
+  <!-- Primary Eukarya / Plantae / Bacteria Logarithmic Spiral Arms -->
+  <path d="M256,256 C272,226 308,216 332,238 C364,268 352,326 304,352 C240,386 156,350 132,276 C104,190 162,98 258,86 C348,74 422,140 426,228"
+        fill="none" stroke="url(#armMain)" stroke-width="14" stroke-linecap="round"/>
+
+  <!-- Secondary Archaea Amber Spiral -->
+  <path d="M256,256 C228,242 214,208 232,182 C254,150 306,154 328,188"
+        fill="none" stroke="url(#armAmber)" stroke-width="10" stroke-linecap="round"/>
+
+  <!-- Tertiary Animalia Coral Spiral -->
+  <path d="M256,256 C268,284 248,322 214,324 C172,326 150,282 164,244"
+        fill="none" stroke="url(#armRose)" stroke-width="10" stroke-linecap="round"/>
+
+  <!-- Fractal Sub-twigs -->
+  <path d="M332,238 C362,228 386,246 392,272" fill="none" stroke="#84cc16" stroke-width="6" stroke-linecap="round"/>
+  <path d="M132,276 C112,306 118,348 148,370" fill="none" stroke="#22d3ee" stroke-width="6" stroke-linecap="round"/>
+  <path d="M258,86 C288,72 322,78 346,98" fill="none" stroke="#a78bfa" stroke-width="6" stroke-linecap="round"/>
+
+  <!-- Luminous Clade Nodes -->
+  <circle cx="256" cy="256" r="20" fill="#f8fafc" stroke="#a78bfa" stroke-width="7"/>
+  <circle cx="332" cy="238" r="12" fill="#84cc16" stroke="#080a0f" stroke-width="3"/>
+  <circle cx="304" cy="352" r="11" fill="#fb7185" stroke="#080a0f" stroke-width="3"/>
+  <circle cx="132" cy="276" r="13" fill="#22d3ee" stroke="#080a0f" stroke-width="3"/>
+  <circle cx="258" cy="86" r="14" fill="#a78bfa" stroke="#080a0f" stroke-width="3"/>
+  <circle cx="426" cy="228" r="12" fill="#22d3ee" stroke="#f8fafc" stroke-width="3"/>
+  <circle cx="328" cy="188" r="10" fill="#d97706" stroke="#080a0f" stroke-width="3"/>
+  <circle cx="164" cy="244" r="9" fill="#fb7185" stroke="#080a0f" stroke-width="2.5"/>
+  <circle cx="392" cy="272" r="8" fill="#f8fafc" stroke="#84cc16" stroke-width="3"/>
+  <circle cx="148" cy="370" r="8" fill="#f8fafc" stroke="#22d3ee" stroke-width="3"/>
+  <circle cx="346" cy="98" r="8" fill="#f8fafc" stroke="#a78bfa" stroke-width="3"/>
+</svg>
