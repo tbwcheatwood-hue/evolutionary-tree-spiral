@@ -215,6 +215,8 @@ fn parse_label_and_ott(raw_label: &str) -> (String, Option<i64>) {
 
 /// Non-recursive, stack-safe streaming Newick parser capable of parsing 2.35M+ node trees
 /// and arbitrary nesting depth (10,000+ levels) without overflowing the call stack.
+/// Handles multi-byte UTF-8 across chunk boundaries, malformed UTF-8 bytes, escaped `''` quotes,
+/// polytomies, missing/zero branch lengths, and `_ott12345` suffixes.
 pub fn parse_newick_streaming<R: BufRead>(mut reader: R) -> Result<Vec<RawTaxonNode>, String> {
     let mut arena: Vec<RawTaxonNode> = Vec::with_capacity(4096);
     let mut stack: Vec<usize> = Vec::with_capacity(256);
@@ -222,75 +224,142 @@ pub fn parse_newick_streaming<R: BufRead>(mut reader: R) -> Result<Vec<RawTaxonN
     let mut current_node: Option<usize> = None;
     let mut reading_branch_len = false;
     let mut in_single_quote = false;
+    let mut pending_quote_close = false;
     let mut in_comment = 0usize;
     let mut internal_counter: usize = 0;
 
     let mut raw_bytes = [0u8; 65536];
+    let mut pending_utf8: Vec<u8> = Vec::with_capacity(8);
+    let mut chunk_bytes: Vec<u8> = Vec::with_capacity(65544);
     let mut saw_semicolon = false;
 
-    loop {
-        let n = reader
-            .read(&mut raw_bytes)
-            .map_err(|e| format!("Newick read error: {e}"))?;
-        if n == 0 {
-            break;
+    let mut process_char = |ch: char| -> Result<bool, String> {
+        if in_comment > 0 {
+            if ch == '[' {
+                in_comment += 1;
+            } else if ch == ']' {
+                in_comment -= 1;
+            }
+            return Ok(false);
         }
-        let chunk = String::from_utf8_lossy(&raw_bytes[..n]);
-        for ch in chunk.chars() {
-            if saw_semicolon {
-                break;
-            }
-            if in_comment > 0 {
-                if ch == '[' {
-                    in_comment += 1;
-                } else if ch == ']' {
-                    in_comment -= 1;
-                }
-                continue;
-            }
-            if in_single_quote {
-                if ch == '\'' {
-                    in_single_quote = false;
-                } else {
-                    buf.push(ch);
-                }
-                continue;
-            }
 
-            match ch {
-                '[' => {
-                    in_comment = 1;
+        if pending_quote_close {
+            if ch == '\'' {
+                // Escaped apostrophe '' inside quoted Newick label
+                buf.push('\'');
+                pending_quote_close = false;
+                return Ok(false);
+            } else {
+                in_single_quote = false;
+                pending_quote_close = false;
+            }
+        }
+
+        if in_single_quote {
+            if ch == '\'' {
+                pending_quote_close = true;
+            } else {
+                buf.push(ch);
+            }
+            return Ok(false);
+        }
+
+        match ch {
+            '[' => {
+                in_comment = 1;
+            }
+            '\'' => {
+                in_single_quote = true;
+            }
+            '(' => {
+                let idx = arena.len();
+                arena.push(RawTaxonNode::new(String::new()));
+                if let Some(&parent_idx) = stack.last() {
+                    arena[idx].parent = Some(parent_idx);
+                    arena[parent_idx].children.push(idx);
                 }
-                '\'' => {
-                    in_single_quote = true;
-                }
-                '(' => {
+                stack.push(idx);
+                current_node = None;
+                reading_branch_len = false;
+                buf.clear();
+            }
+            ',' | ')' => {
+                let target_idx = if let Some(cid) = current_node {
+                    cid
+                } else {
                     let idx = arena.len();
-                    arena.push(RawTaxonNode::new(String::new()));
+                    let mut node = RawTaxonNode::new(String::new());
                     if let Some(&parent_idx) = stack.last() {
-                        arena[idx].parent = Some(parent_idx);
+                        node.parent = Some(parent_idx);
                         arena[parent_idx].children.push(idx);
                     }
-                    stack.push(idx);
-                    current_node = None;
-                    reading_branch_len = false;
-                    buf.clear();
-                }
-                ',' | ')' => {
-                    // Flush pending token on either current_node or newly created leaf
-                    let target_idx = if let Some(cid) = current_node {
-                        cid
-                    } else {
-                        let idx = arena.len();
-                        let mut node = RawTaxonNode::new(String::new());
-                        if let Some(&parent_idx) = stack.last() {
-                            node.parent = Some(parent_idx);
-                            arena[parent_idx].children.push(idx);
-                        }
-                        arena.push(node);
-                        idx
-                    };
+                    arena.push(node);
+                    idx
+                };
 
+                let token = buf.trim().to_string();
+                buf.clear();
+                if reading_branch_len {
+                    if let Ok(len) = token.parse::<f64>() {
+                        if len.is_finite() && len >= 0.0 {
+                            arena[target_idx].branch_len = Some(len);
+                        }
+                    }
+                    reading_branch_len = false;
+                } else if !token.is_empty() {
+                    let (sci, ott) = parse_label_and_ott(&token);
+                    if !sci.is_empty() {
+                        arena[target_idx].scientific_name = sci;
+                    }
+                    if ott.is_some() {
+                        arena[target_idx].ott_id = ott;
+                    }
+                }
+
+                if arena[target_idx].scientific_name.is_empty() {
+                    internal_counter += 1;
+                    arena[target_idx].scientific_name = format!("Clade {}", internal_counter);
+                }
+
+                if ch == ')' {
+                    let popped = stack
+                        .pop()
+                        .ok_or_else(|| "Unbalanced ')' in Newick input".to_string())?;
+                    current_node = Some(popped);
+                } else {
+                    current_node = None;
+                }
+            }
+            ':' => {
+                let target_idx = if let Some(cid) = current_node {
+                    cid
+                } else {
+                    let idx = arena.len();
+                    let mut node = RawTaxonNode::new(String::new());
+                    if let Some(&parent_idx) = stack.last() {
+                        node.parent = Some(parent_idx);
+                        arena[parent_idx].children.push(idx);
+                    }
+                    arena.push(node);
+                    current_node = Some(idx);
+                    idx
+                };
+
+                let token = buf.trim().to_string();
+                buf.clear();
+                if !token.is_empty() {
+                    let (sci, ott) = parse_label_and_ott(&token);
+                    if !sci.is_empty() {
+                        arena[target_idx].scientific_name = sci;
+                    }
+                    if ott.is_some() {
+                        arena[target_idx].ott_id = ott;
+                    }
+                }
+                reading_branch_len = true;
+            }
+            ';' => {
+                if let Some(target_idx) = current_node.or_else(|| stack.last().copied()) {
                     let token = buf.trim().to_string();
                     buf.clear();
                     if reading_branch_len {
@@ -299,7 +368,6 @@ pub fn parse_newick_streaming<R: BufRead>(mut reader: R) -> Result<Vec<RawTaxonN
                                 arena[target_idx].branch_len = Some(len);
                             }
                         }
-                        reading_branch_len = false;
                     } else if !token.is_empty() {
                         let (sci, ott) = parse_label_and_ott(&token);
                         if !sci.is_empty() {
@@ -309,90 +377,92 @@ pub fn parse_newick_streaming<R: BufRead>(mut reader: R) -> Result<Vec<RawTaxonN
                             arena[target_idx].ott_id = ott;
                         }
                     }
-
                     if arena[target_idx].scientific_name.is_empty() {
-                        internal_counter += 1;
-                        arena[target_idx].scientific_name =
-                            format!("Clade {}", internal_counter);
+                        arena[target_idx].scientific_name = "LUCA".to_string();
                     }
-
-                    if ch == ')' {
-                        let popped = stack
-                            .pop()
-                            .ok_or_else(|| "Unbalanced ')' in Newick input".to_string())?;
-                        current_node = Some(popped);
+                } else if !buf.trim().is_empty() {
+                    let (sci, ott) = parse_label_and_ott(&buf);
+                    let mut root = RawTaxonNode::new(if sci.is_empty() {
+                        "LUCA".to_string()
                     } else {
-                        current_node = None;
-                    }
+                        sci
+                    });
+                    root.ott_id = ott;
+                    arena.push(root);
                 }
-                ':' => {
-                    let target_idx = if let Some(cid) = current_node {
-                        cid
-                    } else {
-                        let idx = arena.len();
-                        let mut node = RawTaxonNode::new(String::new());
-                        if let Some(&parent_idx) = stack.last() {
-                            node.parent = Some(parent_idx);
-                            arena[parent_idx].children.push(idx);
-                        }
-                        arena.push(node);
-                        current_node = Some(idx);
-                        idx
-                    };
+                stack.clear();
+                return Ok(true);
+            }
+            c if c.is_whitespace() && buf.is_empty() => {}
+            c => {
+                buf.push(c);
+            }
+        }
+        Ok(false)
+    };
 
-                    let token = buf.trim().to_string();
-                    buf.clear();
-                    if !token.is_empty() {
-                        let (sci, ott) = parse_label_and_ott(&token);
-                        if !sci.is_empty() {
-                            arena[target_idx].scientific_name = sci;
-                        }
-                        if ott.is_some() {
-                            arena[target_idx].ott_id = ott;
+    loop {
+        let n = reader
+            .read(&mut raw_bytes)
+            .map_err(|e| format!("Newick read error: {e}"))?;
+        if n == 0 {
+            if !pending_utf8.is_empty() {
+                let s = String::from_utf8_lossy(&pending_utf8);
+                for ch in s.chars() {
+                    if process_char(ch)? {
+                        break;
+                    }
+                }
+                pending_utf8.clear();
+            }
+            break;
+        }
+
+        chunk_bytes.clear();
+        chunk_bytes.extend_from_slice(&pending_utf8);
+        chunk_bytes.extend_from_slice(&raw_bytes[..n]);
+        pending_utf8.clear();
+
+        let mut slice = chunk_bytes.as_slice();
+        while !slice.is_empty() {
+            match std::str::from_utf8(slice) {
+                Ok(valid) => {
+                    for ch in valid.chars() {
+                        if process_char(ch)? {
+                            saw_semicolon = true;
+                            break;
                         }
                     }
-                    reading_branch_len = true;
+                    break;
                 }
-                ';' => {
-                    if let Some(target_idx) = current_node.or_else(|| stack.last().copied()) {
-                        let token = buf.trim().to_string();
-                        buf.clear();
-                        if reading_branch_len {
-                            if let Ok(len) = token.parse::<f64>() {
-                                if len.is_finite() && len >= 0.0 {
-                                    arena[target_idx].branch_len = Some(len);
-                                }
-                            }
-                        } else if !token.is_empty() {
-                            let (sci, ott) = parse_label_and_ott(&token);
-                            if !sci.is_empty() {
-                                arena[target_idx].scientific_name = sci;
-                            }
-                            if ott.is_some() {
-                                arena[target_idx].ott_id = ott;
+                Err(err) => {
+                    let up_to = err.valid_up_to();
+                    if up_to > 0 {
+                        let valid = std::str::from_utf8(&slice[..up_to]).unwrap();
+                        for ch in valid.chars() {
+                            if process_char(ch)? {
+                                saw_semicolon = true;
+                                break;
                             }
                         }
-                        if arena[target_idx].scientific_name.is_empty() {
-                            arena[target_idx].scientific_name = "LUCA".to_string();
-                        }
-                    } else if !buf.trim().is_empty() {
-                        // Single-node Newick e.g. `Homo_sapiens;`
-                        let (sci, ott) = parse_label_and_ott(&buf);
-                        let mut root = RawTaxonNode::new(if sci.is_empty() {
-                            "LUCA".to_string()
-                        } else {
-                            sci
-                        });
-                        root.ott_id = ott;
-                        arena.push(root);
                     }
-                    stack.clear();
-                    saw_semicolon = true;
+                    if saw_semicolon {
+                        break;
+                    }
+                    if let Some(invalid_len) = err.error_len() {
+                        if process_char('\u{FFFD}')? {
+                            saw_semicolon = true;
+                            break;
+                        }
+                        slice = &slice[up_to + invalid_len..];
+                    } else {
+                        pending_utf8.extend_from_slice(&slice[up_to..]);
+                        break;
+                    }
                 }
-                c if c.is_whitespace() && buf.is_empty() => {}
-                c => {
-                    buf.push(c);
-                }
+            }
+            if saw_semicolon {
+                break;
             }
         }
         if saw_semicolon {
@@ -404,7 +474,6 @@ pub fn parse_newick_streaming<R: BufRead>(mut reader: R) -> Result<Vec<RawTaxonN
         return Err("Newick input produced an empty tree".to_string());
     }
 
-    // Ensure root node has a sensible name & rank
     if arena[0].scientific_name.trim().is_empty()
         || arena[0].scientific_name.starts_with("Clade ")
         || arena[0].scientific_name.eq_ignore_ascii_case("cellular organisms")
@@ -422,16 +491,17 @@ pub fn parse_ott_taxonomy_map(path: &Path) -> Result<HashMap<i64, OttEntry>, Str
     let lower = path.to_string_lossy().to_lowercase();
 
     let mut process_tsv = |reader: &mut dyn BufRead| -> Result<(), String> {
-        let mut line = String::new();
+        let mut raw_line = Vec::with_capacity(512);
         let mut is_header = true;
         loop {
-            line.clear();
+            raw_line.clear();
             let read = reader
-                .read_line(&mut line)
+                .read_until(b'\n', &mut raw_line)
                 .map_err(|e| format!("OTT read error: {e}"))?;
             if read == 0 {
                 break;
             }
+            let line = String::from_utf8_lossy(&raw_line);
             if is_header {
                 is_header = false;
                 if line.starts_with("uid") {
@@ -546,15 +616,16 @@ pub fn parse_ncbi_names_dmp(path: &Path) -> Result<HashMap<String, (Option<Strin
     let mut syn_by_taxid: HashMap<i64, Vec<String>> = HashMap::new();
 
     let mut process_dmp = |reader: &mut dyn BufRead| -> Result<(), String> {
-        let mut line = String::new();
+        let mut raw_line = Vec::with_capacity(512);
         loop {
-            line.clear();
+            raw_line.clear();
             let read = reader
-                .read_line(&mut line)
+                .read_until(b'\n', &mut raw_line)
                 .map_err(|e| format!("names.dmp read error: {e}"))?;
             if read == 0 {
                 break;
             }
+            let line = String::from_utf8_lossy(&raw_line);
             let cols: Vec<&str> = line.split("\t|\t").collect();
             if cols.len() < 4 {
                 continue;
@@ -799,8 +870,38 @@ pub fn calibrate_and_interpolate_dates(arena: &mut [RawTaxonNode]) {
     }
 }
 
+struct StagingCleanupGuard {
+    tmp_path: PathBuf,
+    disarmed: bool,
+}
+
+impl StagingCleanupGuard {
+    fn new(tmp_path: PathBuf) -> Self {
+        Self {
+            tmp_path,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for StagingCleanupGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = fs::remove_file(&self.tmp_path);
+            let shm = PathBuf::from(format!("{}-shm", self.tmp_path.display()));
+            let wal = PathBuf::from(format!("{}-wal", self.tmp_path.display()));
+            let _ = fs::remove_file(shm);
+            let _ = fs::remove_file(wal);
+        }
+    }
+}
+
 /// High-speed bulk writer writing into `<dest>.db.tmp`, creating indexes + FTS5, analyzing,
-/// enabling WAL mode, and atomically renaming into place.
+/// enabling WAL mode, and atomically renaming into place. Cleans up partial `.db.tmp` files on error/cancel.
 pub fn write_pack_database(
     dest: &Path,
     pack_id: &str,
@@ -810,6 +911,19 @@ pub fn write_pack_database(
     arena: &[RawTaxonNode],
     window: Option<&Window>,
 ) -> Result<PackInfo, String> {
+    write_pack_database_cancellable(dest, pack_id, pack_name, version, source, arena, window, None)
+}
+
+pub fn write_pack_database_cancellable(
+    dest: &Path,
+    pack_id: &str,
+    pack_name: &str,
+    version: &str,
+    source: &str,
+    arena: &[RawTaxonNode],
+    window: Option<&Window>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<PackInfo, String> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create pack directory '{}': {e}", parent.display()))?;
@@ -818,6 +932,13 @@ pub fn write_pack_database(
     let tmp_path = dest.with_extension("db.tmp");
     if tmp_path.exists() {
         let _ = fs::remove_file(&tmp_path);
+    }
+    let mut guard = StagingCleanupGuard::new(tmp_path.clone());
+
+    if let Some(flag) = cancel_flag {
+        if flag.load(Ordering::SeqCst) {
+            return Err("Pack build cancelled by user".to_string());
+        }
     }
 
     emit_progress(
@@ -862,6 +983,13 @@ pub fn write_pack_database(
                 .map_err(|e| format!("Failed to prepare taxa insert: {e}"))?;
 
             for (idx, node) in arena.iter().enumerate() {
+                if idx % 10_000 == 0 {
+                    if let Some(flag) = cancel_flag {
+                        if flag.load(Ordering::SeqCst) {
+                            return Err("Pack build cancelled by user".to_string());
+                        }
+                    }
+                }
                 let id = (idx + 1) as i64;
                 let parent_id = node.parent.map(|p| (p + 1) as i64);
                 if node.children.is_empty() && !node.extinct {
@@ -940,6 +1068,13 @@ pub fn write_pack_database(
                 .prepare("INSERT INTO taxa_fts (rowid, scientific_name, common_name, synonyms) VALUES (?1, ?2, ?3, ?4)")
                 .map_err(|e| format!("Failed to prepare FTS5 insert: {e}"))?;
             for (idx, node) in arena.iter().enumerate() {
+                if idx % 10_000 == 0 {
+                    if let Some(flag) = cancel_flag {
+                        if flag.load(Ordering::SeqCst) {
+                            return Err("Pack build cancelled by user".to_string());
+                        }
+                    }
+                }
                 let syns = if node.synonyms.is_empty() {
                     String::new()
                 } else {
@@ -968,6 +1103,7 @@ pub fn write_pack_database(
     }
     fs::rename(&tmp_path, dest)
         .map_err(|e| format!("Failed to move staging pack to '{}': {e}", dest.display()))?;
+    guard.disarm();
 
     read_pack_info_from_path(dest, pack_id)
 }
@@ -1196,28 +1332,33 @@ pub fn switch_active_pack(
     Ok(info)
 }
 
-#[tauri::command]
-pub fn delete_pack(
-    app: AppHandle,
-    pack_state: State<'_, TaxonomyPackState>,
-    pack_id: String,
+pub fn delete_pack_checked(
+    pack_state: &TaxonomyPackState,
+    packs_dir: &Path,
+    active_pack_id: &str,
+    pack_id: &str,
 ) -> Result<(), String> {
-    let clean_id = sanitize_pack_id(&pack_id);
+    let clean_id = sanitize_pack_id(pack_id);
     if clean_id == CORE_PACK_ID {
         return Err("Cannot delete the bundled core taxonomy pack.".to_string());
     }
-    let active = pack_state.ensure_initialized(&app)?;
-    if active.pack_id == clean_id {
-        let core_path = pack_db_file_path(&app, CORE_PACK_ID)?;
-        let _ = pack_state.activate_pack_file(CORE_PACK_ID, core_path)?;
-        if let Ok(cfg_path) = config_file_path(&app) {
-            if let Ok(mut cfg) = read_config_from_path(&cfg_path) {
-                cfg.active_pack_id = CORE_PACK_ID.to_string();
-                let _ = write_config_to_path(&cfg_path, &cfg);
+    if active_pack_id == clean_id {
+        return Err(
+            "Cannot delete the currently active taxonomy pack. Switch to another pack first."
+                .to_string(),
+        );
+    }
+    if let Ok(guard) = pack_state.active.read() {
+        if let Some(ref handle) = *guard {
+            if handle.pack_id == clean_id {
+                return Err(
+                    "Cannot delete the currently active taxonomy pack. Switch to another pack first."
+                        .to_string(),
+                );
             }
         }
     }
-    let target = pack_db_file_path(&app, &clean_id)?;
+    let target = packs_dir.join(format!("taxonomy_{clean_id}.db"));
     if target.exists() {
         fs::remove_file(&target)
             .map_err(|e| format!("Failed to remove pack '{}': {e}", target.display()))?;
@@ -1227,6 +1368,17 @@ pub fn delete_pack(
     let _ = fs::remove_file(shm);
     let _ = fs::remove_file(wal);
     Ok(())
+}
+
+#[tauri::command]
+pub fn delete_pack(
+    app: AppHandle,
+    pack_state: State<'_, TaxonomyPackState>,
+    pack_id: String,
+) -> Result<(), String> {
+    let active = pack_state.ensure_initialized(&app)?;
+    let dir = packs_dir_path(&app)?;
+    delete_pack_checked(&pack_state, &dir, &active.pack_id, &pack_id)
 }
 
 #[tauri::command]
@@ -1356,7 +1508,7 @@ pub async fn import_pack_file(
         enrich_arena_metadata(&mut arena, None, None);
         calibrate_and_interpolate_dates(&mut arena);
         compute_euler_tour(&mut arena);
-        write_pack_database(
+        write_pack_database_cancellable(
             &dest,
             &clean_id,
             &display_name,
@@ -1364,6 +1516,7 @@ pub async fn import_pack_file(
             "User Newick Import",
             &arena,
             Some(&win_clone),
+            Some(&cancel_flag),
         )
     })
     .await
@@ -1635,7 +1788,7 @@ async fn build_full_life_pack_inner(
         calibrate_and_interpolate_dates(&mut arena);
         compute_euler_tour(&mut arena);
 
-        write_pack_database(
+        write_pack_database_cancellable(
             &dest,
             "otl_full",
             "Open Tree of Life (Full Synthetic Tree)",
@@ -1643,6 +1796,7 @@ async fn build_full_life_pack_inner(
             "Open Tree of Life + OTT 3.7 + NCBI Vernacular",
             &arena,
             Some(&win_clone),
+            Some(&cancel_flag),
         )
     })
     .await
@@ -2145,6 +2299,25 @@ mod tests {
         calibrate_and_interpolate_dates(&mut arena);
         compute_euler_tour(&mut arena);
 
+        // Verify exact Euler-tour invariants on every parent-child pair in arena
+        for (idx, node) in arena.iter().enumerate() {
+            assert!(node.lft < node.rgt, "Node {idx} failed lft < rgt");
+            let mut tip_sum = 0i64;
+            for &cidx in &node.children {
+                let child = &arena[cidx];
+                assert!(
+                    node.lft < child.lft && child.rgt < node.rgt,
+                    "Child {cidx} not strictly nested inside parent {idx}"
+                );
+                tip_sum += child.leaf_count;
+            }
+            if node.children.is_empty() {
+                assert_eq!(node.leaf_count, 1);
+            } else {
+                assert_eq!(node.leaf_count, tip_sum);
+            }
+        }
+
         let dir = temp_dir("100k");
         let db_file = dir.join("taxonomy_bench.db");
         let info = write_pack_database(
@@ -2275,6 +2448,54 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ws_count, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn newick_edge_cases_utf8_polytomy_quoted_apostrophes_and_cancel_cleanup() {
+        // Quoted label with escaped apostrophe ('Darwin''s finch'), polytomy, zero/missing lengths, multi-byte UTF-8
+        let edge_nwk = "('Darwin''s_finch_ott101':0,('Café_taxon':0.05,MissingLen,PolytomyThree)Sub_ott202)LUCA;";
+        let mut arena = parse_newick_str(edge_nwk).unwrap();
+        assert_eq!(arena.len(), 6);
+        assert!(arena.iter().any(|n| n.scientific_name == "Darwin's finch" && n.ott_id == Some(101)));
+        assert!(arena.iter().any(|n| n.scientific_name == "Café taxon"));
+        assert!(arena.iter().any(|n| n.scientific_name == "MissingLen"));
+        calibrate_and_interpolate_dates(&mut arena);
+        compute_euler_tour(&mut arena);
+        assert_eq!(arena[0].leaf_count, 4);
+
+        // Verify cancel_flag cleans up any .db.tmp staging files
+        let dir = temp_dir("cancel_cleanup");
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("taxonomy_cancelled.db");
+        let flag = AtomicBool::new(true);
+        let res = write_pack_database_cancellable(
+            &dest,
+            "cancelled",
+            "Cancelled",
+            "1.0",
+            "test",
+            &arena,
+            None,
+            Some(&flag),
+        );
+        assert!(res.is_err());
+        assert!(!dest.exists());
+        assert!(!dest.with_extension("db.tmp").exists());
+
+        // Verify delete_pack_checked refuses deleting core and active packs
+        let core_db = dir.join("taxonomy_core.db");
+        let alt_db = dir.join("taxonomy_alt2.db");
+        build_core_pack_db(&core_db).unwrap();
+        write_pack_database(&alt_db, "alt2", "Alt2", "1.0", "test", &arena, None).unwrap();
+        let state = TaxonomyPackState::default();
+        state.activate_pack_file("alt2", alt_db.clone()).unwrap();
+        assert!(delete_pack_checked(&state, &dir, "alt2", "core").is_err());
+        assert!(delete_pack_checked(&state, &dir, "alt2", "alt2").is_err());
+        state.activate_pack_file("core", core_db).unwrap();
+        assert!(delete_pack_checked(&state, &dir, "core", "alt2").is_ok());
+        assert!(!alt_db.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

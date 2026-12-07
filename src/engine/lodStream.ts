@@ -2,6 +2,7 @@ import { CLADE_COLORS, RANKS } from "../data/species";
 import { queryLodViewport } from "../services/tauriApi";
 import type {
   CurvePoint,
+  IucnCode,
   LayoutMode,
   LodNodeDto,
   LodViewportBatch,
@@ -97,6 +98,7 @@ export function buildTreeFromLodBatch(
       isCustom: dto.is_custom,
       hasCustom: dto.is_custom,
       extinct: dto.extinct,
+      iucnStatus: (dto.iucn_status as IucnCode | null) ?? null,
       isBud: dto.is_bud,
       hiddenSpeciesCount: dto.hidden_species_count,
       x: dto.x,
@@ -170,6 +172,7 @@ export interface LodStreamCallbacks {
     pack: PackInfo,
     truncated: boolean
   ) => void;
+  onEvict?: (evicted: LodNodeDto) => void;
   onError?: (err: unknown) => void;
 }
 
@@ -179,6 +182,7 @@ export class LodStreamController {
   private inflight = false;
   private pendingImmediate = false;
   private latestSeq = 0;
+  private lastAppliedSeq = 0;
   private lastParams: {
     layout: LayoutMode;
     camX: number;
@@ -186,6 +190,7 @@ export class LodStreamController {
     viewportW: number;
     viewportH: number;
     zoom: number;
+    maxMya?: number;
     showExtinct: boolean;
     focusNodeId: number | null;
     compareIds: number[];
@@ -195,6 +200,9 @@ export class LodStreamController {
   constructor(private callbacks: LodStreamCallbacks) {}
 
   public clearCache(): void {
+    for (const node of this.lruCache.values()) {
+      this.callbacks.onEvict?.(node);
+    }
     this.lruCache.clear();
   }
 
@@ -212,7 +220,11 @@ export class LodStreamController {
     while (this.lruCache.size > MAX_LRU_NODES) {
       const oldestKey = this.lruCache.keys().next().value;
       if (oldestKey === undefined) break;
+      const evicted = this.lruCache.get(oldestKey);
       this.lruCache.delete(oldestKey);
+      if (evicted) {
+        this.callbacks.onEvict?.(evicted);
+      }
     }
   }
 
@@ -252,19 +264,23 @@ export class LodStreamController {
 
     try {
       const batch = await queryLodViewport({
+        request_id: seq,
         layout: p.layout,
         cam_x: p.camX,
         cam_y: p.camY,
         viewport_w: p.viewportW,
         viewport_h: p.viewportH,
         zoom: p.zoom,
+        max_mya: p.maxMya,
         show_extinct: p.showExtinct,
         focus_node_id: p.focusNodeId,
         compare_ids: p.compareIds,
         tour_taxon_names: p.tourTaxonNames,
         node_budget: 3500,
       });
-      if (seq !== this.latestSeq) return;
+      const responseSeq = batch.request_id || seq;
+      if (seq !== this.latestSeq || responseSeq < this.lastAppliedSeq) return;
+      this.lastAppliedSeq = responseSeq;
       this.upsertLru(batch.nodes);
       const { root, allNodes } = buildTreeFromLodBatch(batch, p.layout);
       this.callbacks.onBatchApplied(

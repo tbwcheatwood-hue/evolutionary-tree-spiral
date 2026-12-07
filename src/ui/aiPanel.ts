@@ -730,7 +730,7 @@ export class AiPanel {
 
     const stats = computeSandboxStats(appState.root, appState.sandbox);
     const prunedNames = Array.from(appState.sandbox.prunedPathKeys).map((k) =>
-      k.split("/").pop() || k
+      k.split(">").pop() || k
     );
     const cancelledNames = BIG_FIVE_EXTINCTIONS.filter((e) =>
       appState.sandbox.cancelledExtinctionIds.has(e.id)

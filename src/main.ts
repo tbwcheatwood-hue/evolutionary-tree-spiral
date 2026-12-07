@@ -191,6 +191,7 @@ async function bootstrap(): Promise<void> {
   let lodStreamer: LodStreamController | null = null;
   const budChildrenCache = new Map<number, TaxonRow[]>();
   let hoveredBudTaxonId: number | null = null;
+  let budHoverTimer: number | null = null;
 
   const updateBreadcrumbsForNode = (node: TaxonNode) => {
     if (useLodStreaming && node.taxonId && node.taxonId > 0) {
@@ -243,7 +244,11 @@ async function bootstrap(): Promise<void> {
 
     focusNodeId = taxonId;
     try {
-      const loc = await locateTaxonWorldCoords(taxonId, appState.layoutMode);
+      const loc = await locateTaxonWorldCoords(
+        taxonId,
+        appState.layoutMode,
+        appState.showExtinct
+      );
       if (loc) {
         renderer.flyToWorldCoords(
           loc.x,
@@ -279,6 +284,7 @@ async function bootstrap(): Promise<void> {
         viewportW: window.innerWidth,
         viewportH: window.innerHeight,
         zoom: cam.zoom,
+        maxMya: appState.timeMya,
         showExtinct: appState.showExtinct,
         focusNodeId,
         compareIds: compareTaxonIds,
@@ -310,6 +316,9 @@ async function bootstrap(): Promise<void> {
         renderLegend(legendEl, lodNodes, (n) => renderer.fitToNode(n));
         updateHudPackBadge(lodNodes.length);
       },
+      onEvict: (evicted) => {
+        renderer.evictTaxonResources(evicted.scientific_name);
+      },
       onError: () => {
         // Keep current rendered frame on transient error
       },
@@ -319,6 +328,10 @@ async function bootstrap(): Promise<void> {
       lodMode: true,
       onViewportChange: (_cam, immediate) => triggerLodQuery(immediate),
       onHoverBud: (node, sx, sy) => {
+        if (budHoverTimer !== null) {
+          window.clearTimeout(budHoverTimer);
+          budHoverTimer = null;
+        }
         if (!node || !node.taxonId || node.taxonId <= 0) {
           hoveredBudTaxonId = null;
           budPreviewTooltip.classList.add("hidden");
@@ -329,9 +342,6 @@ async function bootstrap(): Promise<void> {
         budPreviewTooltip.style.top = `${Math.min(window.innerHeight - 130, sy + 14)}px`;
         budPreviewTooltip.classList.remove("hidden");
 
-        if (hoveredBudTaxonId === tid && budChildrenCache.has(tid)) {
-          return;
-        }
         hoveredBudTaxonId = tid;
 
         const paintPreview = (children: TaxonRow[]) => {
@@ -348,13 +358,24 @@ async function bootstrap(): Promise<void> {
 
         const cached = budChildrenCache.get(tid);
         if (cached) {
+          budChildrenCache.delete(tid);
+          budChildrenCache.set(tid, cached);
           paintPreview(cached);
         } else {
-          budPreviewTooltip.innerHTML = `<strong>${node.name}</strong> · ${node.speciesCount.toLocaleString()} spp.<br/><span style="color:#8b949e">Loading sub-clades...</span>`;
-          void getTaxonChildren(tid, 4).then((rows) => {
-            budChildrenCache.set(tid, rows);
-            paintPreview(rows);
-          });
+          budPreviewTooltip.innerHTML = `<strong>${node.name}</strong> · ${node.speciesCount.toLocaleString()} spp.<br/><span style="color:#8b949e">Hovering...</span>`;
+          budHoverTimer = window.setTimeout(() => {
+            budHoverTimer = null;
+            if (hoveredBudTaxonId !== tid) return;
+            void getTaxonChildren(tid, 4).then((rows) => {
+              while (budChildrenCache.size >= 500) {
+                const oldest = budChildrenCache.keys().next().value;
+                if (oldest === undefined) break;
+                budChildrenCache.delete(oldest);
+              }
+              budChildrenCache.set(tid, rows);
+              paintPreview(rows);
+            });
+          }, 120);
         }
       },
     });

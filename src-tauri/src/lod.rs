@@ -11,12 +11,14 @@ use tauri::{AppHandle, State};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LodQueryRequest {
+    pub request_id: Option<u64>,
     pub layout: String,
     pub cam_x: f64,
     pub cam_y: f64,
     pub viewport_w: f64,
     pub viewport_h: f64,
     pub zoom: f64,
+    pub max_mya: Option<f64>,
     pub show_extinct: Option<bool>,
     pub focus_node_id: Option<i64>,
     pub compare_ids: Option<Vec<i64>>,
@@ -53,6 +55,7 @@ pub struct LodNodeDto {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LodViewportBatch {
+    pub request_id: u64,
     pub pack: PackInfo,
     pub layout: String,
     pub nodes: Vec<LodNodeDto>,
@@ -412,52 +415,22 @@ pub fn execute_lod_query(
         }
     }
 
-    // Load root taxon (depth = 0 or lowest id)
+    // Load root taxon via idx_taxa_parent_leaves (O(1), zero table scan)
     let root_sql = format!(
-        "SELECT {SELECT_TAXA_COLS} FROM taxa ORDER BY depth ASC, id ASC LIMIT 1"
+        "SELECT {SELECT_TAXA_COLS} FROM taxa WHERE parent_id IS NULL ORDER BY id ASC LIMIT 1"
     );
-    let root = conn
-        .query_row(&root_sql, [], row_to_taxon)
-        .map_err(|e| format!("Failed to load root taxon: {e}"))?;
-
-    let root_box = match layout {
-        "cladogram" => LayoutBox {
-            x: -440.0,
-            y: 0.0,
-            radius: 320.0,
-            angle: 0.0,
-            theta_start: 0.0,
-            theta_end: std::f64::consts::TAU,
-            span_start: -400.0,
-            span_end: 400.0,
-            arc_inner: None,
-            arc_outer: None,
-        },
-        "chronogram" => LayoutBox {
-            x: -460.0,
-            y: 0.0,
-            radius: 320.0,
-            angle: 0.0,
-            theta_start: 0.0,
-            theta_end: std::f64::consts::TAU,
-            span_start: -400.0,
-            span_end: 400.0,
-            arc_inner: None,
-            arc_outer: None,
-        },
-        _ => LayoutBox {
-            x: 0.0,
-            y: 0.0,
-            radius: 320.0,
-            angle: 0.0,
-            theta_start: 0.0,
-            theta_end: std::f64::consts::TAU,
-            span_start: -400.0,
-            span_end: 400.0,
-            arc_inner: None,
-            arc_outer: None,
-        },
+    let root = match conn.query_row(&root_sql, [], row_to_taxon) {
+        Ok(r) => r,
+        Err(_) => {
+            let fallback_sql = format!(
+                "SELECT {SELECT_TAXA_COLS} FROM taxa WHERE depth = 0 ORDER BY id ASC LIMIT 1"
+            );
+            conn.query_row(&fallback_sql, [], row_to_taxon)
+                .map_err(|e| format!("Failed to load root taxon: {e}"))?
+        }
     };
+
+    let root_box = root_layout_box(layout);
 
     struct PendingNode {
         taxon: TaxonRow,
@@ -614,12 +587,104 @@ pub fn execute_lod_query(
         .collect();
 
     Ok(LodViewportBatch {
+        request_id: req.request_id.unwrap_or(0),
         total_in_pack: pack.total_nodes,
         pack: pack.clone(),
         layout: layout.to_string(),
         nodes,
         truncated_by_budget,
     })
+}
+
+fn root_layout_box(layout: &str) -> LayoutBox {
+    match layout {
+        "cladogram" => LayoutBox {
+            x: -440.0,
+            y: 0.0,
+            radius: 320.0,
+            angle: 0.0,
+            theta_start: 0.0,
+            theta_end: std::f64::consts::TAU,
+            span_start: -400.0,
+            span_end: 400.0,
+            arc_inner: None,
+            arc_outer: None,
+        },
+        "chronogram" => LayoutBox {
+            x: -460.0,
+            y: 0.0,
+            radius: 320.0,
+            angle: 0.0,
+            theta_start: 0.0,
+            theta_end: std::f64::consts::TAU,
+            span_start: -400.0,
+            span_end: 400.0,
+            arc_inner: None,
+            arc_outer: None,
+        },
+        _ => LayoutBox {
+            x: 0.0,
+            y: 0.0,
+            radius: 320.0,
+            angle: 0.0,
+            theta_start: 0.0,
+            theta_end: std::f64::consts::TAU,
+            span_start: -400.0,
+            span_end: 400.0,
+            arc_inner: None,
+            arc_outer: None,
+        },
+    }
+}
+
+pub fn locate_taxon_world_coords_in_conn(
+    conn: &Connection,
+    taxon_id: i64,
+    layout: &str,
+    show_extinct: bool,
+) -> Result<Option<LocateTaxonResult>, String> {
+    let layout_norm = normalize_layout(layout);
+    let Some(target) = query_taxon_by_id(conn, taxon_id)? else {
+        return Ok(None);
+    };
+    let lineage = query_lineage_by_id(conn, taxon_id)?;
+    if lineage.is_empty() {
+        return Ok(None);
+    }
+
+    let mut cur_box = root_layout_box(layout_norm);
+    let extinct_clause = if show_extinct { "" } else { " AND extinct = 0" };
+
+    for window in lineage.windows(2) {
+        let parent = &window[0];
+        let child = &window[1];
+        let sql = format!(
+            "SELECT {SELECT_TAXA_COLS} FROM taxa WHERE parent_id = ?1{extinct_clause} ORDER BY leaf_count DESC, scientific_name ASC LIMIT 600"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("Locate sibling prepare error: {e}"))?;
+        let siblings: Vec<TaxonRow> = stmt
+            .query_map(params![parent.id], row_to_taxon)
+            .map_err(|e| format!("Locate sibling query error: {e}"))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        let boxes = compute_child_layout_boxes(layout_norm, &cur_box, parent.depth, &siblings);
+        if let Some(pos) = siblings.iter().position(|s| s.id == child.id) {
+            if let Some(b) = boxes.get(pos) {
+                cur_box = b.clone();
+            }
+        }
+    }
+
+    Ok(Some(LocateTaxonResult {
+        taxon: target,
+        lineage,
+        x: cur_box.x,
+        y: cur_box.y,
+        radius: cur_box.radius,
+    }))
 }
 
 #[tauri::command]
@@ -644,65 +709,11 @@ pub fn locate_taxon_world_coords(
     pack_state: State<'_, TaxonomyPackState>,
     taxon_id: i64,
     layout: String,
+    show_extinct: Option<bool>,
 ) -> Result<Option<LocateTaxonResult>, String> {
-    let layout_norm = normalize_layout(&layout);
-
+    let extinct = show_extinct.unwrap_or(true);
     pack_state.with_active_conn(&app, |conn, _pack| {
-        let Some(target) = query_taxon_by_id(conn, taxon_id)? else {
-            return Ok(None);
-        };
-        let lineage = query_lineage_by_id(conn, taxon_id)?;
-        if lineage.is_empty() {
-            return Ok(None);
-        }
-
-        let mut cur_box = LayoutBox {
-            x: match layout_norm {
-                "cladogram" => -440.0,
-                "chronogram" => -460.0,
-                _ => 0.0,
-            },
-            y: 0.0,
-            radius: 320.0,
-            angle: 0.0,
-            theta_start: 0.0,
-            theta_end: std::f64::consts::TAU,
-            span_start: -400.0,
-            span_end: 400.0,
-            arc_inner: None,
-            arc_outer: None,
-        };
-
-        for window in lineage.windows(2) {
-            let parent = &window[0];
-            let child = &window[1];
-            let sql = format!(
-                "SELECT {SELECT_TAXA_COLS} FROM taxa WHERE parent_id = ?1 ORDER BY leaf_count DESC, scientific_name ASC"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| format!("Locate sibling prepare error: {e}"))?;
-            let siblings: Vec<TaxonRow> = stmt
-                .query_map(params![parent.id], row_to_taxon)
-                .map_err(|e| format!("Locate sibling query error: {e}"))?
-                .filter_map(|r| r.ok())
-                .collect();
-
-            let boxes = compute_child_layout_boxes(layout_norm, &cur_box, parent.depth, &siblings);
-            if let Some(pos) = siblings.iter().position(|s| s.id == child.id) {
-                if let Some(b) = boxes.get(pos) {
-                    cur_box = b.clone();
-                }
-            }
-        }
-
-        Ok(Some(LocateTaxonResult {
-            taxon: target,
-            lineage,
-            x: cur_box.x,
-            y: cur_box.y,
-            radius: cur_box.radius,
-        }))
+        locate_taxon_world_coords_in_conn(conn, taxon_id, &layout, extinct)
     })
 }
 
@@ -759,12 +770,14 @@ mod tests {
             &pack,
             &[],
             &LodQueryRequest {
+                request_id: Some(7),
                 layout: "spiral".to_string(),
                 cam_x: 0.0,
                 cam_y: 0.0,
                 viewport_w: 1440.0,
                 viewport_h: 900.0,
                 zoom: 0.5, // zoomed out so deep branches remain collapsed buds or hit budget
+                max_mya: None,
                 show_extinct: Some(true),
                 focus_node_id: None,
                 compare_ids: None,
@@ -774,11 +787,53 @@ mod tests {
         )
         .unwrap();
 
+        assert_eq!(batch.request_id, 7);
         assert!(batch.nodes.len() <= 120);
         assert!(batch.truncated_by_budget);
         let buds: Vec<_> = batch.nodes.iter().filter(|n| n.is_bud).collect();
         assert!(!buds.is_empty(), "expected unexpanded clades to be flagged is_bud");
         assert!(buds.iter().all(|b| b.hidden_species_count > 1));
+
+        // Verify forced focus_node_id + coordinate determinism vs locate_taxon_world_coords
+        let target_id: i64 = conn
+            .query_row(
+                "SELECT id FROM taxa WHERE scientific_name='Species 12 5'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let located = locate_taxon_world_coords_in_conn(&conn, target_id, "spiral", true)
+            .unwrap()
+            .unwrap();
+        let focused_batch = execute_lod_query(
+            &conn,
+            &pack,
+            &[],
+            &LodQueryRequest {
+                request_id: Some(8),
+                layout: "spiral".to_string(),
+                cam_x: located.x,
+                cam_y: located.y,
+                viewport_w: 1440.0,
+                viewport_h: 900.0,
+                zoom: 120.0,
+                max_mya: None,
+                show_extinct: Some(true),
+                focus_node_id: Some(target_id),
+                compare_ids: None,
+                tour_taxon_names: None,
+                node_budget: Some(3500),
+            },
+        )
+        .unwrap();
+        let in_batch = focused_batch
+            .nodes
+            .iter()
+            .find(|n| n.id == target_id)
+            .expect("focus_node_id must be force-included in LOD batch");
+        assert!((in_batch.x - located.x).abs() < 1e-9);
+        assert!((in_batch.y - located.y).abs() < 1e-9);
+        assert!((in_batch.radius - located.radius).abs() < 1e-9);
 
         let _ = fs::remove_dir_all(&dir);
     }

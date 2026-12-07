@@ -1,3 +1,4 @@
+import type { UnlistenFn } from "@tauri-apps/api/event";
 import {
   buildFullLifePack,
   cancelPackBuild,
@@ -46,13 +47,40 @@ export class PackManagerController {
 
   private packs: PackInfo[] = [];
   private busy = false;
+  private unlistenProgress: UnlistenFn | null = null;
+  private listenerPending = false;
 
   constructor(private onPackChanged: (pack: PackInfo) => void) {
     this.bindEvents();
-    void subscribePackBuildProgress((p) => this.handleProgress(p));
+  }
+
+  public async attachListener(): Promise<void> {
+    if (this.unlistenProgress || this.listenerPending) return;
+    this.listenerPending = true;
+    try {
+      this.unlistenProgress = await subscribePackBuildProgress((p) =>
+        this.handleProgress(p)
+      );
+    } finally {
+      this.listenerPending = false;
+    }
+  }
+
+  public detachListener(): void {
+    if (this.unlistenProgress) {
+      this.unlistenProgress();
+      this.unlistenProgress = null;
+    }
+  }
+
+  public onModalClosed(): void {
+    if (!this.busy) {
+      this.detachListener();
+    }
   }
 
   public async refresh(): Promise<void> {
+    await this.attachListener();
     try {
       this.packs = await listInstalledPacks();
       this.render();

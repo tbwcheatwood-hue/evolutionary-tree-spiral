@@ -62,6 +62,7 @@ export interface TaxonNode {
   isCustom: boolean;
   hasCustom: boolean;
   extinct: boolean;
+  iucnStatus?: IucnCode | null;
   isBud?: boolean;
   hiddenSpeciesCount?: number;
   // Current rendered geometry (Float64 CPU coordinates)
@@ -387,12 +388,14 @@ export interface MrcaPackResult {
 }
 
 export interface LodQueryRequest {
+  request_id?: number;
   layout: LayoutMode;
   cam_x: number;
   cam_y: number;
   viewport_w: number;
   viewport_h: number;
   zoom: number;
+  max_mya?: number;
   show_extinct?: boolean;
   focus_node_id?: number | null;
   compare_ids?: number[];
@@ -427,6 +430,7 @@ export interface LodNodeDto {
 }
 
 export interface LodViewportBatch {
+  request_id: number;
   pack: PackInfo;
   layout: string;
   nodes: LodNodeDto[];

@@ -444,12 +444,14 @@ export async function queryLodViewport(
 
 export async function locateTaxonWorldCoords(
   taxonId: number,
-  layout: string
+  layout: string,
+  showExtinct = true
 ): Promise<LocateTaxonResult | null> {
   if (!isTauriRuntime()) return null;
   return invoke<LocateTaxonResult | null>("locate_taxon_world_coords", {
     taxonId,
     layout,
+    showExtinct,
   });
 }
 

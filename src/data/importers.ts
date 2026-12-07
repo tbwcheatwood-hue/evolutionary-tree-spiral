@@ -1,4 +1,6 @@
-import type { SpeciesRecord, TaxonNode } from "../types";
+import { appState } from "../state";
+import type { IucnCode, SpeciesRecord, TaxonNode } from "../types";
+import { BASELINE_IUCN, IUCN_COLORS } from "./species";
 
 /**
  * Minimal Newick parser turning leaf names and optional branch lengths into
@@ -163,12 +165,16 @@ export function parseJsonSpecies(jsonText: string): SpeciesRecord[] {
 }
 
 export function exportTreeSvg(root: TaxonNode, width = 1440, height = 900): string {
+  // Iterative BFS/stack collection (zero recursion)
   const nodes: TaxonNode[] = [];
-  const visit = (n: TaxonNode) => {
-    nodes.push(n);
-    for (const c of n.children) visit(c);
-  };
-  visit(root);
+  const stack: TaxonNode[] = [root];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    nodes.push(cur);
+    for (let i = cur.children.length - 1; i >= 0; i--) {
+      stack.push(cur.children[i]);
+    }
+  }
 
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   for (const n of nodes) {
@@ -188,31 +194,51 @@ export function exportTreeSvg(root: TaxonNode, width = 1440, height = 900): stri
   const esc = (s: string) =>
     s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
+  const nodeColor = (n: TaxonNode): string => {
+    if (appState.showIucnOverlay) {
+      const code = (appState.conservationMap.get(n.name.toLowerCase())?.iucn_status ||
+        n.iucnStatus ||
+        BASELINE_IUCN[n.name] ||
+        "") as IucnCode;
+      if (code && IUCN_COLORS[code]) return IUCN_COLORS[code];
+    }
+    return n.color;
+  };
+
   const parts: string[] = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`,
     `<rect width="100%" height="100%" fill="#080a0f"/>`,
   ];
 
   for (const n of nodes) {
+    const col = nodeColor(n);
     if (n.parent) {
       if (n.curvePts && n.curvePts.length >= 2) {
         const d = n.curvePts
           .map((p, idx) => `${idx === 0 ? "M" : "L"}${tx(p.x).toFixed(1)},${ty(p.y).toFixed(1)}`)
           .join(" ");
-        parts.push(`<path d="${d}" fill="none" stroke="${n.color}" stroke-opacity="0.55" stroke-width="${Math.max(0.6, Math.min(3.5, n.radius * scale * 0.04)).toFixed(2)}"/>`);
+        parts.push(`<path d="${d}" fill="none" stroke="${col}" stroke-opacity="0.55" stroke-width="${Math.max(0.6, Math.min(3.5, n.radius * scale * 0.04)).toFixed(2)}"/>`);
       } else {
-        parts.push(`<line x1="${tx(n.parent.x).toFixed(1)}" y1="${ty(n.parent.y).toFixed(1)}" x2="${tx(n.x).toFixed(1)}" y2="${ty(n.y).toFixed(1)}" stroke="${n.color}" stroke-opacity="0.5" stroke-width="1"/>`);
+        parts.push(`<line x1="${tx(n.parent.x).toFixed(1)}" y1="${ty(n.parent.y).toFixed(1)}" x2="${tx(n.x).toFixed(1)}" y2="${ty(n.y).toFixed(1)}" stroke="${col}" stroke-opacity="0.5" stroke-width="1"/>`);
       }
     }
   }
 
   for (const n of nodes) {
+    const col = nodeColor(n);
     const r = Math.max(1.5, Math.min(10, n.radius * scale * 0.08));
     const px = tx(n.x).toFixed(1);
     const py = ty(n.y).toFixed(1);
-    parts.push(`<circle cx="${px}" cy="${py}" r="${r.toFixed(1)}" fill="${n.children.length === 0 ? "#f8fafc" : n.color}"/>`);
-    if (n.rankIndex <= 2 || n.children.length === 0) {
-      parts.push(`<text x="${px}" y="${(Number(py) - r - 3).toFixed(1)}" font-family="sans-serif" font-size="${n.rankIndex <= 2 ? 12 : 8}" fill="#e6edf3" text-anchor="middle">${esc(n.name)}</text>`);
+    parts.push(`<circle cx="${px}" cy="${py}" r="${r.toFixed(1)}" fill="${n.children.length === 0 && !n.isBud ? "#f8fafc" : col}"/>`);
+    if (n.isBud && (n.hiddenSpeciesCount ?? n.speciesCount) > 1) {
+      parts.push(`<circle cx="${px}" cy="${py}" r="${(r + 3.5).toFixed(1)}" fill="none" stroke="${col}" stroke-dasharray="2.5 2.5" stroke-opacity="0.8"/>`);
+    }
+    if (n.rankIndex <= 2 || n.children.length === 0 || n.isBud) {
+      const lbl =
+        n.isBud && (n.hiddenSpeciesCount ?? n.speciesCount) > 1
+          ? `${n.name} · ${(n.hiddenSpeciesCount ?? n.speciesCount).toLocaleString()} spp.`
+          : n.name;
+      parts.push(`<text x="${px}" y="${(Number(py) - r - 3).toFixed(1)}" font-family="sans-serif" font-size="${n.rankIndex <= 2 ? 12 : 8}" fill="#e6edf3" text-anchor="middle">${esc(lbl)}</text>`);
     }
   }
 

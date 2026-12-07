@@ -147,6 +147,26 @@ export class SpiralRenderer {
     window.removeEventListener("resize", this.handleResize);
     window.removeEventListener("mousemove", this.handleMouseMove);
     window.removeEventListener("mouseup", this.handleMouseUp);
+    this.glScene?.dispose();
+    this.glScene = null;
+    this.clearSvgCache();
+  }
+
+  public evictTaxonResources(taxonName: string): void {
+    const img = this.svgImageCache.get(taxonName);
+    if (img && img !== "pending") {
+      img.src = "";
+    }
+    this.svgImageCache.delete(taxonName);
+  }
+
+  public clearSvgCache(): void {
+    for (const img of this.svgImageCache.values()) {
+      if (img !== "pending") {
+        img.src = "";
+      }
+    }
+    this.svgImageCache.clear();
   }
 
   public getRoot(): TaxonNode {
@@ -296,11 +316,12 @@ export class SpiralRenderer {
     this.cam.ty = node.y;
     const minDim = Math.min(this.width, this.height);
     const desiredScreenR =
-      minDim * (node.isBud ? 0.36 : node.children.length === 0 ? 0.22 : 0.34);
-    this.cam.tzoom = Math.max(
-      MIN_ZOOM,
-      Math.min(MAX_ZOOM, desiredScreenR / Math.max(1e-5, node.radius))
-    );
+      minDim * (node.isBud ? 0.42 : node.children.length === 0 ? 0.22 : 0.34);
+    const targetBySpan = desiredScreenR / Math.max(1e-6, node.radius);
+    const nextZoom = node.isBud
+      ? Math.max(this.cam.zoom * 2.5, targetBySpan, 24 / Math.max(1e-6, node.radius))
+      : targetBySpan;
+    this.cam.tzoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, nextZoom));
     this.cameraSettledNotified = false;
     this.onViewportChange?.(this.cam, true);
     this.onSelectNode(node);
@@ -541,8 +562,9 @@ export class SpiralRenderer {
 
   private resolveNodeColor(node: TaxonNode): string {
     if (appState.showIucnOverlay) {
-      const cached = appState.conservationMap.get(node.name);
+      const cached = appState.conservationMap.get(node.name.toLowerCase());
       const code = (cached?.iucn_status ||
+        node.iucnStatus ||
         BASELINE_IUCN[node.name] ||
         "") as IucnCode;
       if (code && IUCN_COLORS[code]) {
@@ -637,10 +659,25 @@ export class SpiralRenderer {
   private getOrLoadSvgImage(taxon: string): HTMLImageElement | null {
     const cached = this.svgImageCache.get(taxon);
     if (cached === "pending") return null;
-    if (cached) return cached;
+    if (cached) {
+      // Touch LRU recency
+      this.svgImageCache.delete(taxon);
+      this.svgImageCache.set(taxon, cached);
+      return cached;
+    }
 
     const sil = appState.silhouetteMap.get(taxon);
     if (!sil || !sil.svg_data) return null;
+
+    while (this.svgImageCache.size >= 256) {
+      const oldestKey = this.svgImageCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldImg = this.svgImageCache.get(oldestKey);
+      if (oldImg && oldImg !== "pending") {
+        oldImg.src = "";
+      }
+      this.svgImageCache.delete(oldestKey);
+    }
 
     this.svgImageCache.set(taxon, "pending");
     const img = new Image();

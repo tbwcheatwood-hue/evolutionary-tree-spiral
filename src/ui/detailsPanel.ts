@@ -236,7 +236,8 @@ export class DetailsPanelController {
     const targetName = node.name;
 
     // Immediate offline IUCN badge
-    const localCode = (appState.conservationMap.get(targetName)?.iucn_status ||
+    const localCode = (appState.conservationMap.get(targetName.toLowerCase())?.iucn_status ||
+      node.iucnStatus ||
       BASELINE_IUCN[targetName] ||
       "") as IucnCode;
     this.renderIucnBadge(localCode || null);
@@ -272,7 +273,7 @@ export class DetailsPanelController {
     try {
       const meta = await resolveTaxonMetadata(targetName);
       if (meta) {
-        appState.conservationMap.set(targetName, meta);
+        appState.conservationMap.set(targetName.toLowerCase(), meta);
         if (this.currentNode?.name === targetName) {
           this.renderIucnBadge(meta.iucn_status as IucnCode);
           this.onMetadataUpdated();

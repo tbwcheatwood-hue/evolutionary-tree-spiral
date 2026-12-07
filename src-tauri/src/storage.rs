@@ -611,7 +611,7 @@ pub fn open_db(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open_with_flags(path, OpenFlags::default())
         .map_err(|e| format!("Failed to open database '{}': {e}", path.display()))?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;",
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY;",
     )
     .map_err(|e| format!("Failed to configure user_data pragmas: {e}"))?;
     conn.execute_batch(SCHEMA)
@@ -963,6 +963,7 @@ CREATE TABLE IF NOT EXISTS pack_meta (
 
 pub const TAXONOMY_PACK_INDEXES_AND_FTS: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_taxa_parent ON taxa(parent_id);
+CREATE INDEX IF NOT EXISTS idx_taxa_parent_leaves ON taxa(parent_id, leaf_count DESC, scientific_name ASC);
 CREATE INDEX IF NOT EXISTS idx_taxa_nested ON taxa(lft, rgt);
 CREATE INDEX IF NOT EXISTS idx_taxa_rank_leaves ON taxa(depth, leaf_count DESC);
 CREATE INDEX IF NOT EXISTS idx_taxa_ott ON taxa(ott_id);
@@ -1037,11 +1038,11 @@ pub struct ActivePackHandle {
     pub pack_id: String,
     pub db_path: PathBuf,
     pub meta: PackInfo,
-    pub conn: Mutex<Connection>,
+    pub pool: Mutex<Vec<Connection>>,
 }
 
 pub struct TaxonomyPackState {
-    pub active: RwLock<Option<ActivePackHandle>>,
+    pub active: RwLock<Option<Arc<ActivePackHandle>>>,
     pub build_cancelled: Arc<AtomicBool>,
     pub building: AtomicBool,
 }
@@ -1132,17 +1133,24 @@ impl TaxonomyPackState {
     pub fn activate_pack_file(&self, pack_id: &str, db_path: PathBuf) -> Result<PackInfo, String> {
         let info = read_pack_info_from_path(&db_path, pack_id)?;
         let conn = open_pack_readonly(&db_path)?;
-        let handle = ActivePackHandle {
+        let handle = Arc::new(ActivePackHandle {
             pack_id: info.pack_id.clone(),
             db_path,
             meta: info.clone(),
-            conn: Mutex::new(conn),
+            pool: Mutex::new(vec![conn]),
+        });
+        let old = {
+            let mut guard = self
+                .active
+                .write()
+                .map_err(|_| "TaxonomyPackState lock poisoned".to_string())?;
+            guard.replace(handle)
         };
-        let mut guard = self
-            .active
-            .write()
-            .map_err(|_| "TaxonomyPackState lock poisoned".to_string())?;
-        *guard = Some(handle);
+        if let Some(old_arc) = old {
+            if let Ok(mut p) = old_arc.pool.lock() {
+                p.clear();
+            }
+        }
         Ok(info)
     }
 
@@ -1182,18 +1190,38 @@ impl TaxonomyPackState {
         F: FnOnce(&Connection, &PackInfo) -> Result<R, String>,
     {
         self.ensure_initialized(app)?;
-        let guard = self
-            .active
-            .read()
-            .map_err(|_| "TaxonomyPackState lock poisoned".to_string())?;
-        let handle = guard
-            .as_ref()
-            .ok_or_else(|| "No active taxonomy pack loaded".to_string())?;
-        let conn = handle
-            .conn
-            .lock()
-            .map_err(|_| "Pack connection mutex poisoned".to_string())?;
-        f(&conn, &handle.meta)
+        let handle = {
+            let guard = self
+                .active
+                .read()
+                .map_err(|_| "TaxonomyPackState lock poisoned".to_string())?;
+            guard
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| "No active taxonomy pack loaded".to_string())?
+        };
+
+        let pooled = {
+            let mut pool = handle
+                .pool
+                .lock()
+                .map_err(|_| "Pack connection pool mutex poisoned".to_string())?;
+            pool.pop()
+        };
+
+        let conn = match pooled {
+            Some(c) => c,
+            None => open_pack_readonly(&handle.db_path)?,
+        };
+
+        let result = f(&conn, &handle.meta);
+
+        if let Ok(mut pool) = handle.pool.lock() {
+            if pool.len() < 8 {
+                pool.push(conn);
+            }
+        }
+        result
     }
 }
 
@@ -1236,24 +1264,33 @@ pub fn query_taxon_by_name_in_conn(conn: &Connection, name: &str) -> Result<Opti
 }
 
 pub fn query_lineage_by_id(conn: &Connection, id: i64) -> Result<Vec<TaxonRow>, String> {
-    let target = match query_taxon_by_id(conn, id)? {
-        Some(t) => t,
-        None => return Ok(Vec::new()),
-    };
-    let sql = format!(
-        "SELECT {SELECT_TAXA_COLS} FROM taxa WHERE lft <= ?1 AND rgt >= ?2 ORDER BY lft ASC"
-    );
+    let mut chain = Vec::new();
+    let sql = format!("SELECT {SELECT_TAXA_COLS} FROM taxa WHERE id = ?1");
     let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| format!("Failed to prepare lineage query: {e}"))?;
-    let rows = stmt
-        .query_map(params![target.lft, target.rgt], row_to_taxon)
-        .map_err(|e| format!("Failed to query lineage: {e}"))?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r.map_err(|e| format!("Failed to read lineage row: {e}"))?);
+        .prepare_cached(&sql)
+        .map_err(|e| format!("Failed to prepare lineage step query: {e}"))?;
+
+    let mut cur_id = Some(id);
+    let mut seen = HashSet::new();
+    let max_hops = 20_000usize;
+
+    while let Some(nid) = cur_id {
+        if chain.len() >= max_hops || !seen.insert(nid) {
+            break;
+        }
+        let row_opt = stmt
+            .query_row(params![nid], row_to_taxon)
+            .optional()
+            .map_err(|e| format!("Failed to fetch taxon {nid}: {e}"))?;
+        let Some(row) = row_opt else {
+            break;
+        };
+        cur_id = row.parent_id;
+        chain.push(row);
     }
-    Ok(out)
+
+    chain.reverse();
+    Ok(chain)
 }
 
 pub fn query_mrca_by_ids(
@@ -1261,22 +1298,17 @@ pub fn query_mrca_by_ids(
     id_a: i64,
     id_b: i64,
 ) -> Result<Option<TaxonRow>, String> {
-    let a = match query_taxon_by_id(conn, id_a)? {
-        Some(t) => t,
-        None => return Ok(None),
+    let Some(b) = query_taxon_by_id(conn, id_b)? else {
+        return Ok(None);
     };
-    let b = match query_taxon_by_id(conn, id_b)? {
-        Some(t) => t,
-        None => return Ok(None),
-    };
-    let min_lft = a.lft.min(b.lft);
-    let max_rgt = a.rgt.max(b.rgt);
-    let sql = format!(
-        "SELECT {SELECT_TAXA_COLS} FROM taxa WHERE lft <= ?1 AND rgt >= ?2 ORDER BY lft DESC LIMIT 1"
-    );
-    conn.query_row(&sql, params![min_lft, max_rgt], row_to_taxon)
-        .optional()
-        .map_err(|e| format!("Failed to query MRCA: {e}"))
+    let lineage_a = query_lineage_by_id(conn, id_a)?;
+    // Walk deepest-to-root checking exact Euler nested-set containment (O(depth) PK lookups, 0 table scans)
+    for anc in lineage_a.into_iter().rev() {
+        if anc.lft <= b.lft && anc.rgt >= b.rgt {
+            return Ok(Some(anc));
+        }
+    }
+    Ok(None)
 }
 
 #[allow(dead_code)]
@@ -1297,15 +1329,36 @@ pub fn is_subtree_member(
 }
 
 pub fn build_fts_match_expression(query: &str) -> String {
-    let tokens: Vec<String> = query
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+    let raw_tokens: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
-        .map(|t| {
-            let clean = t.replace('"', "");
-            format!("\"{clean}\"*")
-        })
+        .map(|t| t.to_string())
         .collect();
-    tokens.join(" ")
+
+    if raw_tokens.is_empty() {
+        return String::new();
+    }
+
+    let non_operator_tokens: Vec<&String> = raw_tokens
+        .iter()
+        .filter(|t| !matches!(t.to_ascii_uppercase().as_str(), "AND" | "OR" | "NOT" | "NEAR"))
+        .collect();
+
+    let chosen: Vec<String> = if !non_operator_tokens.is_empty() {
+        non_operator_tokens
+            .into_iter()
+            .take(8)
+            .map(|t| format!("\"{t}\"*"))
+            .collect()
+    } else {
+        raw_tokens
+            .iter()
+            .take(8)
+            .map(|t| format!("\"{t}\"*"))
+            .collect()
+    };
+
+    chosen.join(" ")
 }
 
 pub fn search_taxa_fts_in_conn(
@@ -1960,5 +2013,70 @@ mod tests {
             .unwrap();
         assert_eq!(md, "Observed post-K-Pg radiation.");
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn fts5_sanitizes_hostile_syntax_and_ranks_major_clades_first() {
+        let expr = build_fts_match_expression("\"Canis\" -lupus (test)* AND OR NOT ::: '' ---");
+        assert_eq!(expr, "\"Canis\"* \"lupus\"* \"test\"*");
+
+        let only_ops = build_fts_match_expression("AND OR NOT");
+        assert_eq!(only_ops, "\"AND\"* \"OR\"* \"NOT\"*");
+
+        assert_eq!(build_fts_match_expression("---:::'''***()"), "");
+
+        let dir = temp_dir();
+        let db = dir.join("taxonomy_fts_test.db");
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(TAXONOMY_PACK_SCHEMA).unwrap();
+            conn.execute_batch(TAXONOMY_PACK_INDEXES_AND_FTS).unwrap();
+            // Insert root, Canis lupus (leaf_count=12), and Canis lupus familiaris (leaf_count=1)
+            conn.execute(
+                "INSERT INTO taxa (id, parent_id, lft, rgt, depth, leaf_count, scientific_name, common_name, rank, divergence_mya, extinct)
+                 VALUES (1, NULL, 1, 6, 0, 12, 'LUCA', 'Tree of Life', 'Root', 3800.0, 0),
+                        (2, 1, 2, 5, 1, 12, 'Canis lupus', 'Gray Wolf', 'Species', 2.0, 0),
+                        (3, 2, 3, 4, 2, 1, 'Canis lupus familiaris', 'Domestic Dog', 'Subspecies', 0.02, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO taxa_fts (rowid, scientific_name, common_name, synonyms)
+                 VALUES (1, 'LUCA', 'Tree of Life', ''),
+                        (2, 'Canis lupus', 'Gray Wolf', 'Timber Wolf'),
+                        (3, 'Canis lupus familiaris', 'Domestic Dog', '')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let ro = open_pack_readonly(&db).unwrap();
+        let hits = search_taxa_fts_in_conn(&ro, "\"Canis\" -lupus (Wolf)* AND OR NOT", 10).unwrap();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].scientific_name, "Canis lupus");
+
+        let exact_hits = search_taxa_fts_in_conn(&ro, "Canis lupus", 10).unwrap();
+        assert_eq!(exact_hits[0].scientific_name, "Canis lupus");
+
+        // Verify EXPLAIN QUERY PLAN uses indexes (zero full table SCAN taxa)
+        for sql in [
+            "EXPLAIN QUERY PLAN SELECT id, parent_id, lft, rgt, depth, leaf_count, scientific_name, common_name, rank, divergence_mya, extinct, iucn_status, ott_id, gbif_id, summary FROM taxa WHERE id = 2",
+            "EXPLAIN QUERY PLAN SELECT id, parent_id, lft, rgt, depth, leaf_count, scientific_name, common_name, rank, divergence_mya, extinct, iucn_status, ott_id, gbif_id, summary FROM taxa WHERE parent_id = 1 ORDER BY leaf_count DESC, scientific_name ASC LIMIT 50",
+        ] {
+            let mut stmt = ro.prepare(sql).unwrap();
+            let details: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|x| x.unwrap())
+                .collect();
+            let joined = details.join(" | ");
+            assert!(
+                !joined.contains("SCAN taxa"),
+                "Unexpected table scan in query plan: {joined}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

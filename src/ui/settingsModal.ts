@@ -159,6 +159,7 @@ export class SettingsModalController {
 
   public close(): void {
     this.modal.classList.add("hidden");
+    this.packManager?.onModalClosed();
   }
 
   public async checkConnection(): Promise<void> {

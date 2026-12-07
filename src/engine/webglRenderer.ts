@@ -322,4 +322,17 @@ export class WebGL2Scene {
 
     gl.bindVertexArray(null);
   }
+
+  public dispose(): void {
+    const gl = this.gl;
+    gl.deleteBuffer(this.quadBuf);
+    gl.deleteBuffer(this.instBuf);
+    gl.deleteBuffer(this.lineBuf);
+    gl.deleteVertexArray(this.nodeVao);
+    gl.deleteVertexArray(this.lineVao);
+    gl.deleteProgram(this.nodeProg);
+    gl.deleteProgram(this.lineProg);
+    this.nodeData = new Float32Array(0);
+    this.lineData = new Float32Array(0);
+  }
 }
