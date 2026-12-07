@@ -3,12 +3,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, State};
 
 pub const DEFAULT_LM_BASE_URL: &str = "http://localhost:1234/v1";
 pub const DEFAULT_TTS_BASE_URL: &str = "http://127.0.0.1:8768";
 pub const DEFAULT_TEMPERATURE: f32 = 0.4;
+pub const CORE_PACK_ID: &str = "core";
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -73,6 +76,7 @@ pub struct AppConfig {
     pub fast_profile_id: String,
     pub deep_profile_id: String,
     pub tts: TtsConfig,
+    pub active_pack_id: String,
 }
 
 impl Default for AppConfig {
@@ -86,6 +90,7 @@ impl Default for AppConfig {
             deep_profile_id: primary.id.clone(),
             profiles: vec![primary],
             tts: TtsConfig::default(),
+            active_pack_id: CORE_PACK_ID.to_string(),
         }
     }
 }
@@ -148,6 +153,12 @@ impl AppConfig {
         }
         self.tts.speed = self.tts.speed.clamp(0.5, 2.0);
 
+        if self.active_pack_id.trim().is_empty() {
+            self.active_pack_id = CORE_PACK_ID.to_string();
+        } else {
+            self.active_pack_id = sanitize_pack_id(&self.active_pack_id);
+        }
+
         self
     }
 
@@ -170,6 +181,26 @@ impl AppConfig {
             temperature: self.temperature,
             ..AiProfile::default()
         }
+    }
+}
+
+pub fn sanitize_pack_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        CORE_PACK_ID.to_string()
+    } else {
+        cleaned
     }
 }
 
@@ -231,6 +262,23 @@ impl SpeciesRecord {
             "species" => Some(&mut self.species),
             _ => None,
         }
+    }
+
+    pub fn deepest_parent_name(&self) -> String {
+        for cand in [
+            &self.genus,
+            &self.family,
+            &self.order,
+            &self.class_name,
+            &self.phylum,
+            &self.kingdom,
+            &self.domain,
+        ] {
+            if !cand.trim().is_empty() {
+                return cand.trim().to_string();
+            }
+        }
+        "LUCA".to_string()
     }
 }
 
@@ -350,6 +398,22 @@ pub fn species_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("custom_species.json"))
 }
 
+pub fn packs_dir_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app data dir: {e}"))?;
+    let packs = dir.join("packs");
+    fs::create_dir_all(&packs)
+        .map_err(|e| format!("Failed to create packs dir '{}': {e}", packs.display()))?;
+    Ok(packs)
+}
+
+pub fn pack_db_file_path(app: &AppHandle, pack_id: &str) -> Result<PathBuf, String> {
+    let dir = packs_dir_path(app)?;
+    Ok(dir.join(format!("taxonomy_{}.db", sanitize_pack_id(pack_id))))
+}
+
 pub fn read_config_from_path(path: &Path) -> Result<AppConfig, String> {
     if !path.exists() {
         return Ok(AppConfig::default());
@@ -440,10 +504,11 @@ pub fn save_custom_species(
 }
 
 /* =====================================================================
- * SQLite cache, taxa & workspace storage (Phase 1, Phase 4 & Phase 7)
+ * Split Database: user_data.db (mutable user state & external caches)
  * ===================================================================== */
 
-pub const DB_FILE: &str = "evolutionary_tree.db";
+pub const USER_DB_FILE: &str = "user_data.db";
+pub const LEGACY_DB_FILE: &str = "evolutionary_tree.db";
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS media_cache (
@@ -492,7 +557,41 @@ CREATE TABLE IF NOT EXISTS taxa (
     is_custom INTEGER NOT NULL DEFAULT 1,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ai_cache (
+    cache_key TEXT PRIMARY KEY,
+    response_text TEXT NOT NULL,
+    model TEXT,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS custom_taxa_overlays (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_ott_id INTEGER,
+    parent_name TEXT NOT NULL,
+    scientific_name TEXT NOT NULL UNIQUE,
+    common_name TEXT,
+    rank TEXT NOT NULL,
+    divergence_mya REAL NOT NULL,
+    extinct INTEGER NOT NULL DEFAULT 0,
+    summary TEXT,
+    record_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
 "#;
+
+pub fn migrate_legacy_user_db(dir: &Path) -> Result<PathBuf, String> {
+    let user_db = dir.join(USER_DB_FILE);
+    let legacy_db = dir.join(LEGACY_DB_FILE);
+    if !user_db.exists() && legacy_db.exists() {
+        fs::copy(&legacy_db, &user_db).map_err(|e| {
+            format!(
+                "Failed to migrate legacy db '{}' -> '{}': {e}",
+                legacy_db.display(),
+                user_db.display()
+            )
+        })?;
+    }
+    Ok(user_db)
+}
 
 pub fn db_path(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
@@ -501,7 +600,7 @@ pub fn db_path(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("Failed to resolve app data dir: {e}"))?;
     fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create app data dir '{}': {e}", dir.display()))?;
-    Ok(dir.join(DB_FILE))
+    migrate_legacy_user_db(&dir)
 }
 
 pub fn open_db(path: &Path) -> Result<Connection, String> {
@@ -511,9 +610,28 @@ pub fn open_db(path: &Path) -> Result<Connection, String> {
     }
     let conn = Connection::open_with_flags(path, OpenFlags::default())
         .map_err(|e| format!("Failed to open database '{}': {e}", path.display()))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;",
+    )
+    .map_err(|e| format!("Failed to configure user_data pragmas: {e}"))?;
     conn.execute_batch(SCHEMA)
-        .map_err(|e| format!("Failed to initialize database schema: {e}"))?;
+        .map_err(|e| format!("Failed to initialize user_data schema: {e}"))?;
     Ok(conn)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomOverlayRow {
+    pub id: i64,
+    pub parent_ott_id: Option<i64>,
+    pub parent_name: String,
+    pub scientific_name: String,
+    pub common_name: Option<String>,
+    pub rank: String,
+    pub divergence_mya: f64,
+    pub extinct: bool,
+    pub summary: Option<String>,
+    pub record_json: String,
+    pub created_at: i64,
 }
 
 pub fn sync_custom_taxa_to_sqlite(
@@ -523,6 +641,8 @@ pub fn sync_custom_taxa_to_sqlite(
     let ts = now_ms();
     conn.execute("DELETE FROM taxa WHERE is_custom = 1", [])
         .map_err(|e| format!("Failed to clear custom taxa: {e}"))?;
+    conn.execute("DELETE FROM custom_taxa_overlays", [])
+        .map_err(|e| format!("Failed to clear custom overlays: {e}"))?;
     for rec in species {
         let json = serde_json::to_string(rec).map_err(|e| format!("{e}"))?;
         conn.execute(
@@ -532,8 +652,96 @@ pub fn sync_custom_taxa_to_sqlite(
             params![rec.species, json, ts],
         )
         .map_err(|e| format!("Failed to upsert taxon '{}': {e}", rec.species))?;
+
+        let parent_name = rec.deepest_parent_name();
+        conn.execute(
+            "INSERT INTO custom_taxa_overlays (parent_ott_id, parent_name, scientific_name, common_name, rank, divergence_mya, extinct, summary, record_json, created_at)
+             VALUES (NULL, ?1, ?2, ?3, 'Species', ?4, 0, ?5, ?6, ?7)
+             ON CONFLICT(scientific_name) DO UPDATE SET parent_name=?1, common_name=?3, divergence_mya=?4, summary=?5, record_json=?6",
+            params![
+                parent_name,
+                rec.species,
+                rec.common,
+                rec.mya,
+                rec.fact,
+                json,
+                ts
+            ],
+        )
+        .map_err(|e| format!("Failed to upsert custom overlay '{}': {e}", rec.species))?;
     }
     Ok(())
+}
+
+pub fn upsert_custom_overlay(
+    conn: &Connection,
+    rec: &SpeciesRecord,
+    parent_name: &str,
+    parent_ott_id: Option<i64>,
+) -> Result<(), String> {
+    let ts = now_ms();
+    let json = serde_json::to_string(rec).map_err(|e| format!("{e}"))?;
+    conn.execute(
+        "INSERT INTO taxa (species, record_json, is_custom, updated_at)
+         VALUES (?1, ?2, 1, ?3)
+         ON CONFLICT(species) DO UPDATE SET record_json=?2, is_custom=1, updated_at=?3",
+        params![rec.species, json, ts],
+    )
+    .map_err(|e| format!("Failed to upsert custom taxon '{}': {e}", rec.species))?;
+
+    let effective_parent = if parent_name.trim().is_empty() {
+        rec.deepest_parent_name()
+    } else {
+        parent_name.trim().to_string()
+    };
+    conn.execute(
+        "INSERT INTO custom_taxa_overlays (parent_ott_id, parent_name, scientific_name, common_name, rank, divergence_mya, extinct, summary, record_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, 'Species', ?5, 0, ?6, ?7, ?8)
+         ON CONFLICT(scientific_name) DO UPDATE SET parent_ott_id=?1, parent_name=?2, common_name=?4, divergence_mya=?5, summary=?6, record_json=?7",
+        params![
+            parent_ott_id,
+            effective_parent,
+            rec.species,
+            rec.common,
+            rec.mya,
+            rec.fact,
+            json,
+            ts
+        ],
+    )
+    .map_err(|e| format!("Failed to upsert overlay '{}': {e}", rec.species))?;
+    Ok(())
+}
+
+pub fn list_custom_overlays(conn: &Connection) -> Result<Vec<CustomOverlayRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, parent_ott_id, parent_name, scientific_name, common_name, rank, divergence_mya, extinct, summary, record_json, created_at
+             FROM custom_taxa_overlays ORDER BY id ASC",
+        )
+        .map_err(|e| format!("Failed to prepare custom_taxa_overlays query: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(CustomOverlayRow {
+                id: row.get(0)?,
+                parent_ott_id: row.get(1)?,
+                parent_name: row.get(2)?,
+                scientific_name: row.get(3)?,
+                common_name: row.get(4)?,
+                rank: row.get(5)?,
+                divergence_mya: row.get(6)?,
+                extinct: row.get::<_, i64>(7)? != 0,
+                summary: row.get(8)?,
+                record_json: row.get(9)?,
+                created_at: row.get(10)?,
+            })
+        })
+        .map_err(|e| format!("Failed to query custom_taxa_overlays: {e}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("Failed to read overlay row: {e}"))?);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -723,6 +931,558 @@ pub fn list_field_notes(app: AppHandle, workspace_id: String) -> Result<Vec<Fiel
         out.push(r.map_err(|e| format!("Failed to read field note row: {e}"))?);
     }
     Ok(out)
+}
+
+/* =====================================================================
+ * Hot-Swappable Massive Taxonomy Pack Database (taxonomy_<pack_id>.db)
+ * ===================================================================== */
+
+pub const TAXONOMY_PACK_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS taxa (
+    id INTEGER PRIMARY KEY,
+    parent_id INTEGER,
+    lft INTEGER NOT NULL,
+    rgt INTEGER NOT NULL,
+    depth INTEGER NOT NULL,
+    leaf_count INTEGER NOT NULL,
+    scientific_name TEXT NOT NULL,
+    common_name TEXT,
+    rank TEXT,
+    divergence_mya REAL NOT NULL,
+    extinct INTEGER NOT NULL DEFAULT 0,
+    iucn_status TEXT,
+    ott_id INTEGER,
+    gbif_id INTEGER,
+    summary TEXT
+);
+CREATE TABLE IF NOT EXISTS pack_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"#;
+
+pub const TAXONOMY_PACK_INDEXES_AND_FTS: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_taxa_parent ON taxa(parent_id);
+CREATE INDEX IF NOT EXISTS idx_taxa_nested ON taxa(lft, rgt);
+CREATE INDEX IF NOT EXISTS idx_taxa_rank_leaves ON taxa(depth, leaf_count DESC);
+CREATE INDEX IF NOT EXISTS idx_taxa_ott ON taxa(ott_id);
+CREATE INDEX IF NOT EXISTS idx_taxa_sci_nocase ON taxa(scientific_name COLLATE NOCASE);
+CREATE VIRTUAL TABLE IF NOT EXISTS taxa_fts USING fts5(
+    scientific_name,
+    common_name,
+    synonyms,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaxonRow {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub lft: i64,
+    pub rgt: i64,
+    pub depth: i32,
+    pub leaf_count: i64,
+    pub scientific_name: String,
+    pub common_name: Option<String>,
+    pub rank: Option<String>,
+    pub divergence_mya: f64,
+    pub extinct: bool,
+    pub iucn_status: Option<String>,
+    pub ott_id: Option<i64>,
+    pub gbif_id: Option<i64>,
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackInfo {
+    pub pack_id: String,
+    pub name: String,
+    pub version: String,
+    pub source: String,
+    pub total_nodes: u64,
+    pub extant_species: u64,
+    pub extinct_taxa: u64,
+    pub common_names_mapped: u64,
+    pub built_at: i64,
+    pub disk_bytes: u64,
+    pub file_path: String,
+    pub is_active: bool,
+    pub is_core: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaxonSearchHit {
+    pub id: i64,
+    pub scientific_name: String,
+    pub common_name: Option<String>,
+    pub rank: String,
+    pub depth: i32,
+    pub leaf_count: i64,
+    pub divergence_mya: f64,
+    pub extinct: bool,
+    pub iucn_status: Option<String>,
+    pub ott_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MrcaPackResult {
+    pub mrca: TaxonRow,
+    pub lineage_a: Vec<TaxonRow>,
+    pub lineage_b: Vec<TaxonRow>,
+    pub divergence_mya: f64,
+}
+
+pub struct ActivePackHandle {
+    pub pack_id: String,
+    pub db_path: PathBuf,
+    pub meta: PackInfo,
+    pub conn: Mutex<Connection>,
+}
+
+pub struct TaxonomyPackState {
+    pub active: RwLock<Option<ActivePackHandle>>,
+    pub build_cancelled: Arc<AtomicBool>,
+    pub building: AtomicBool,
+}
+
+impl Default for TaxonomyPackState {
+    fn default() -> Self {
+        Self {
+            active: RwLock::new(None),
+            build_cancelled: Arc::new(AtomicBool::new(false)),
+            building: AtomicBool::new(false),
+        }
+    }
+}
+
+pub fn open_pack_readonly(path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("Failed to open taxonomy pack '{}': {e}", path.display()))?;
+    let _ = conn.execute_batch(
+        "PRAGMA mmap_size = 268435456; PRAGMA cache_size = -32000; PRAGMA temp_store = MEMORY; PRAGMA query_only = ON;",
+    );
+    Ok(conn)
+}
+
+pub fn read_pack_info_from_path(path: &Path, active_pack_id: &str) -> Result<PackInfo, String> {
+    let conn = open_pack_readonly(path)?;
+    let meta_val = |k: &str| -> Option<String> {
+        conn.query_row(
+            "SELECT value FROM pack_meta WHERE key = ?1",
+            params![k],
+            |row| row.get(0),
+        )
+        .ok()
+    };
+
+    let filename_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(CORE_PACK_ID)
+        .strip_prefix("taxonomy_")
+        .unwrap_or(CORE_PACK_ID);
+
+    let pack_id = meta_val("pack_id").unwrap_or_else(|| sanitize_pack_id(filename_id));
+    let name = meta_val("name").unwrap_or_else(|| pack_id.clone());
+    let version = meta_val("version").unwrap_or_else(|| "1.0.0".to_string());
+    let source = meta_val("source").unwrap_or_else(|| "local".to_string());
+    let total_nodes = meta_val("total_nodes")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            conn.query_row("SELECT COUNT(*) FROM taxa", [], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+                .max(0) as u64
+        });
+    let extant_species = meta_val("extant_species")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let extinct_taxa = meta_val("extinct_taxa")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let common_names_mapped = meta_val("common_names_mapped")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let built_at = meta_val("built_at")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let disk_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+
+    Ok(PackInfo {
+        is_active: pack_id == active_pack_id,
+        is_core: pack_id == CORE_PACK_ID,
+        pack_id,
+        name,
+        version,
+        source,
+        total_nodes,
+        extant_species,
+        extinct_taxa,
+        common_names_mapped,
+        built_at,
+        disk_bytes,
+        file_path: path.to_string_lossy().to_string(),
+    })
+}
+
+impl TaxonomyPackState {
+    pub fn activate_pack_file(&self, pack_id: &str, db_path: PathBuf) -> Result<PackInfo, String> {
+        let info = read_pack_info_from_path(&db_path, pack_id)?;
+        let conn = open_pack_readonly(&db_path)?;
+        let handle = ActivePackHandle {
+            pack_id: info.pack_id.clone(),
+            db_path,
+            meta: info.clone(),
+            conn: Mutex::new(conn),
+        };
+        let mut guard = self
+            .active
+            .write()
+            .map_err(|_| "TaxonomyPackState lock poisoned".to_string())?;
+        *guard = Some(handle);
+        Ok(info)
+    }
+
+    pub fn ensure_initialized(&self, app: &AppHandle) -> Result<PackInfo, String> {
+        {
+            let guard = self
+                .active
+                .read()
+                .map_err(|_| "TaxonomyPackState lock poisoned".to_string())?;
+            if let Some(ref handle) = *guard {
+                return Ok(handle.meta.clone());
+            }
+        }
+
+        let core_path = pack_db_file_path(app, CORE_PACK_ID)?;
+        if !core_path.exists() {
+            crate::pack_builder::build_core_pack_db(&core_path)?;
+        }
+
+        let cfg = config_file_path(app)
+            .and_then(|p| read_config_from_path(&p))
+            .unwrap_or_default();
+
+        let target_id = sanitize_pack_id(&cfg.active_pack_id);
+        let target_path = pack_db_file_path(app, &target_id)?;
+        if target_path.exists() {
+            if let Ok(info) = self.activate_pack_file(&target_id, target_path) {
+                return Ok(info);
+            }
+        }
+
+        self.activate_pack_file(CORE_PACK_ID, core_path)
+    }
+
+    pub fn with_active_conn<F, R>(&self, app: &AppHandle, f: F) -> Result<R, String>
+    where
+        F: FnOnce(&Connection, &PackInfo) -> Result<R, String>,
+    {
+        self.ensure_initialized(app)?;
+        let guard = self
+            .active
+            .read()
+            .map_err(|_| "TaxonomyPackState lock poisoned".to_string())?;
+        let handle = guard
+            .as_ref()
+            .ok_or_else(|| "No active taxonomy pack loaded".to_string())?;
+        let conn = handle
+            .conn
+            .lock()
+            .map_err(|_| "Pack connection mutex poisoned".to_string())?;
+        f(&conn, &handle.meta)
+    }
+}
+
+pub fn row_to_taxon(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaxonRow> {
+    Ok(TaxonRow {
+        id: row.get(0)?,
+        parent_id: row.get(1)?,
+        lft: row.get(2)?,
+        rgt: row.get(3)?,
+        depth: row.get(4)?,
+        leaf_count: row.get(5)?,
+        scientific_name: row.get(6)?,
+        common_name: row.get(7)?,
+        rank: row.get(8)?,
+        divergence_mya: row.get(9)?,
+        extinct: row.get::<_, i64>(10)? != 0,
+        iucn_status: row.get(11)?,
+        ott_id: row.get(12)?,
+        gbif_id: row.get(13)?,
+        summary: row.get(14)?,
+    })
+}
+
+pub const SELECT_TAXA_COLS: &str = "id, parent_id, lft, rgt, depth, leaf_count, scientific_name, common_name, rank, divergence_mya, extinct, iucn_status, ott_id, gbif_id, summary";
+
+pub fn query_taxon_by_id(conn: &Connection, id: i64) -> Result<Option<TaxonRow>, String> {
+    let sql = format!("SELECT {SELECT_TAXA_COLS} FROM taxa WHERE id = ?1");
+    conn.query_row(&sql, params![id], row_to_taxon)
+        .optional()
+        .map_err(|e| format!("Failed to fetch taxon {id}: {e}"))
+}
+
+pub fn query_taxon_by_name_in_conn(conn: &Connection, name: &str) -> Result<Option<TaxonRow>, String> {
+    let sql = format!(
+        "SELECT {SELECT_TAXA_COLS} FROM taxa WHERE scientific_name = ?1 COLLATE NOCASE ORDER BY leaf_count DESC LIMIT 1"
+    );
+    conn.query_row(&sql, params![name.trim()], row_to_taxon)
+        .optional()
+        .map_err(|e| format!("Failed to fetch taxon '{name}': {e}"))
+}
+
+pub fn query_lineage_by_id(conn: &Connection, id: i64) -> Result<Vec<TaxonRow>, String> {
+    let target = match query_taxon_by_id(conn, id)? {
+        Some(t) => t,
+        None => return Ok(Vec::new()),
+    };
+    let sql = format!(
+        "SELECT {SELECT_TAXA_COLS} FROM taxa WHERE lft <= ?1 AND rgt >= ?2 ORDER BY lft ASC"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("Failed to prepare lineage query: {e}"))?;
+    let rows = stmt
+        .query_map(params![target.lft, target.rgt], row_to_taxon)
+        .map_err(|e| format!("Failed to query lineage: {e}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("Failed to read lineage row: {e}"))?);
+    }
+    Ok(out)
+}
+
+pub fn query_mrca_by_ids(
+    conn: &Connection,
+    id_a: i64,
+    id_b: i64,
+) -> Result<Option<TaxonRow>, String> {
+    let a = match query_taxon_by_id(conn, id_a)? {
+        Some(t) => t,
+        None => return Ok(None),
+    };
+    let b = match query_taxon_by_id(conn, id_b)? {
+        Some(t) => t,
+        None => return Ok(None),
+    };
+    let min_lft = a.lft.min(b.lft);
+    let max_rgt = a.rgt.max(b.rgt);
+    let sql = format!(
+        "SELECT {SELECT_TAXA_COLS} FROM taxa WHERE lft <= ?1 AND rgt >= ?2 ORDER BY lft DESC LIMIT 1"
+    );
+    conn.query_row(&sql, params![min_lft, max_rgt], row_to_taxon)
+        .optional()
+        .map_err(|e| format!("Failed to query MRCA: {e}"))
+}
+
+#[allow(dead_code)]
+pub fn is_subtree_member(
+    conn: &Connection,
+    ancestor_id: i64,
+    child_id: i64,
+) -> Result<bool, String> {
+    let ok: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM taxa a JOIN taxa b ON b.id = ?2 WHERE a.id = ?1 AND b.lft BETWEEN a.lft AND a.rgt",
+            params![ancestor_id, child_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Subtree check failed: {e}"))?;
+    Ok(ok.is_some())
+}
+
+pub fn build_fts_match_expression(query: &str) -> String {
+    let tokens: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            let clean = t.replace('"', "");
+            format!("\"{clean}\"*")
+        })
+        .collect();
+    tokens.join(" ")
+}
+
+pub fn search_taxa_fts_in_conn(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<TaxonSearchHit>, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, scientific_name, common_name, COALESCE(rank, 'Clade'), depth, leaf_count, divergence_mya, extinct, iucn_status, ott_id
+                 FROM taxa WHERE depth <= 2 ORDER BY depth ASC, leaf_count DESC LIMIT ?1",
+            )
+            .map_err(|e| format!("Failed to prepare root search: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 100) as i64], |row| {
+                Ok(TaxonSearchHit {
+                    id: row.get(0)?,
+                    scientific_name: row.get(1)?,
+                    common_name: row.get(2)?,
+                    rank: row.get(3)?,
+                    depth: row.get(4)?,
+                    leaf_count: row.get(5)?,
+                    divergence_mya: row.get(6)?,
+                    extinct: row.get::<_, i64>(7)? != 0,
+                    iucn_status: row.get(8)?,
+                    ott_id: row.get(9)?,
+                })
+            })
+            .map_err(|e| format!("Failed root search: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("{e}"))?);
+        }
+        return Ok(out);
+    }
+
+    let match_expr = build_fts_match_expression(trimmed);
+    if match_expr.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let lower_q = trimmed.to_lowercase();
+    let lim = limit.clamp(1, 100) as i64;
+    let mut stmt = conn
+        .prepare(
+            "SELECT t.id, t.scientific_name, t.common_name, COALESCE(t.rank, 'Clade'),
+                    t.depth, t.leaf_count, t.divergence_mya, t.extinct, t.iucn_status, t.ott_id
+             FROM taxa_fts
+             JOIN taxa t ON t.id = taxa_fts.rowid
+             WHERE taxa_fts MATCH ?1
+             ORDER BY
+               CASE
+                 WHEN LOWER(t.scientific_name) = ?2 THEN 0
+                 WHEN LOWER(COALESCE(t.common_name, '')) = ?2 THEN 1
+                 WHEN LOWER(t.scientific_name) LIKE ?3 THEN 2
+                 WHEN LOWER(COALESCE(t.common_name, '')) LIKE ?3 THEN 3
+                 ELSE 4
+               END ASC,
+               t.leaf_count DESC,
+               bm25(taxa_fts) ASC
+             LIMIT ?4",
+        )
+        .map_err(|e| format!("Failed to prepare FTS5 search: {e}"))?;
+
+    let prefix_like = format!("{lower_q}%");
+    let rows = stmt
+        .query_map(params![match_expr, lower_q, prefix_like, lim], |row| {
+            Ok(TaxonSearchHit {
+                id: row.get(0)?,
+                scientific_name: row.get(1)?,
+                common_name: row.get(2)?,
+                rank: row.get(3)?,
+                depth: row.get(4)?,
+                leaf_count: row.get(5)?,
+                divergence_mya: row.get(6)?,
+                extinct: row.get::<_, i64>(7)? != 0,
+                iucn_status: row.get(8)?,
+                ott_id: row.get(9)?,
+            })
+        })
+        .map_err(|e| format!("FTS5 search query failed: {e}"))?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("FTS5 row error: {e}"))?);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn search_taxa_fts(
+    app: AppHandle,
+    pack_state: State<'_, TaxonomyPackState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<TaxonSearchHit>, String> {
+    let lim = limit.unwrap_or(18).clamp(1, 100);
+    pack_state.with_active_conn(&app, |conn, _meta| search_taxa_fts_in_conn(conn, &query, lim))
+}
+
+#[tauri::command]
+pub fn get_taxon_lineage(
+    app: AppHandle,
+    pack_state: State<'_, TaxonomyPackState>,
+    taxon_id: i64,
+) -> Result<Vec<TaxonRow>, String> {
+    pack_state.with_active_conn(&app, |conn, _meta| query_lineage_by_id(conn, taxon_id))
+}
+
+#[tauri::command]
+pub fn get_taxon_mrca(
+    app: AppHandle,
+    pack_state: State<'_, TaxonomyPackState>,
+    taxon_a_id: i64,
+    taxon_b_id: i64,
+) -> Result<Option<MrcaPackResult>, String> {
+    pack_state.with_active_conn(&app, |conn, _meta| {
+        let Some(mrca) = query_mrca_by_ids(conn, taxon_a_id, taxon_b_id)? else {
+            return Ok(None);
+        };
+        let lineage_a = query_lineage_by_id(conn, taxon_a_id)?;
+        let lineage_b = query_lineage_by_id(conn, taxon_b_id)?;
+        let divergence_mya = mrca.divergence_mya;
+        Ok(Some(MrcaPackResult {
+            mrca,
+            lineage_a,
+            lineage_b,
+            divergence_mya,
+        }))
+    })
+}
+
+#[tauri::command]
+pub fn get_taxon_children(
+    app: AppHandle,
+    pack_state: State<'_, TaxonomyPackState>,
+    taxon_id: i64,
+    limit: Option<usize>,
+) -> Result<Vec<TaxonRow>, String> {
+    let lim = limit.unwrap_or(50).clamp(1, 500) as i64;
+    pack_state.with_active_conn(&app, |conn, _meta| {
+        let sql = format!(
+            "SELECT {SELECT_TAXA_COLS} FROM taxa WHERE parent_id = ?1 ORDER BY leaf_count DESC, scientific_name ASC LIMIT ?2"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("Failed to prepare children query: {e}"))?;
+        let rows = stmt
+            .query_map(params![taxon_id, lim], row_to_taxon)
+            .map_err(|e| format!("Failed to query children: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("{e}"))?);
+        }
+        Ok(out)
+    })
+}
+
+#[tauri::command]
+pub fn get_taxon_by_name(
+    app: AppHandle,
+    pack_state: State<'_, TaxonomyPackState>,
+    scientific_name: String,
+) -> Result<Option<TaxonRow>, String> {
+    pack_state.with_active_conn(&app, |conn, _meta| {
+        query_taxon_by_name_in_conn(conn, &scientific_name)
+    })
+}
+
+#[tauri::command]
+pub fn get_active_pack_info(
+    app: AppHandle,
+    pack_state: State<'_, TaxonomyPackState>,
+) -> Result<PackInfo, String> {
+    pack_state.ensure_initialized(&app)
 }
 
 /* =====================================================================
@@ -927,14 +1687,16 @@ pub fn cache_get_sequence(
 mod tests {
     use super::*;
 
-    fn temp_file(name: &str) -> PathBuf {
+    fn temp_dir() -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir()
-            .join(format!("ets_test_{}_{}", std::process::id(), nanos))
-            .join(name)
+        std::env::temp_dir().join(format!("ets_test_{}_{}", std::process::id(), nanos))
+    }
+
+    fn temp_file(name: &str) -> PathBuf {
+        temp_dir().join(name)
     }
 
     fn sample_species() -> SpeciesRecord {
@@ -991,6 +1753,7 @@ mod tests {
                 voice: "father_fox".to_string(),
                 speed: 1.05,
             },
+            active_pack_id: "otl_full".to_string(),
         };
         write_config_to_path(&path, &custom).unwrap();
         let loaded = read_config_from_path(&path).unwrap();
@@ -1006,6 +1769,7 @@ mod tests {
         let parsed: AppConfig = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.selected_model, "gemma");
         assert_eq!(parsed.profiles.len(), 1);
+        assert_eq!(parsed.active_pack_id, CORE_PACK_ID);
         assert_eq!(parsed.resolve_role("fast").base_url, "http://localhost:1234/v1");
     }
 
@@ -1089,9 +1853,21 @@ mod tests {
     }
 
     #[test]
-    fn schema_creates_all_tables() {
-        let path = temp_file("schema.db");
-        let conn = open_db(&path).unwrap();
+    fn schema_creates_all_user_data_tables_and_migrates_legacy() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join(LEGACY_DB_FILE);
+        {
+            let conn = open_db(&legacy).unwrap();
+            conn.execute(
+                "INSERT INTO workspaces (id, name, state_json, updated_at) VALUES ('ws_legacy', 'Legacy', '{}', 100)",
+                [],
+            )
+            .unwrap();
+        }
+        let migrated_path = migrate_legacy_user_db(&dir).unwrap();
+        assert!(migrated_path.ends_with(USER_DB_FILE));
+        let conn = open_db(&migrated_path).unwrap();
         let expected = [
             "media_cache",
             "conservation_cache",
@@ -1100,6 +1876,8 @@ mod tests {
             "workspaces",
             "field_notes",
             "taxa",
+            "ai_cache",
+            "custom_taxa_overlays",
         ];
         for table in expected {
             let count: i64 = conn
@@ -1111,7 +1889,15 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 1, "table '{table}' should exist");
         }
-        let _ = fs::remove_dir_all(path.parent().unwrap());
+        let ws_name: String = conn
+            .query_row(
+                "SELECT name FROM workspaces WHERE id='ws_legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ws_name, "Legacy");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

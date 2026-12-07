@@ -1,5 +1,6 @@
 import { DEEP_TIME_TOURS } from "../data/species";
-import type { LayoutMode, TaxonNode } from "../types";
+import { isTauriRuntime, searchTaxaFts } from "../services/tauriApi";
+import type { LayoutMode, TaxonNode, TaxonSearchHit } from "../types";
 
 export interface PaletteAction {
   id: string;
@@ -11,12 +12,16 @@ export interface PaletteAction {
 export interface CommandPaletteDeps {
   getAllNodes: () => TaxonNode[];
   onJumpToNode: (node: TaxonNode) => void;
+  onJumpToTaxonHit?: (hit: TaxonSearchHit) => void;
   onCompareNodes: (a: TaxonNode, b: TaxonNode) => void;
+  onCompareHits?: (a: TaxonSearchHit, b: TaxonSearchHit) => void;
   onSwitchLayout: (mode: LayoutMode) => void;
-  onToggleOverlay: (key: "iucn" | "paleo" | "sandbox" | "extinct" | "traits") => void;
+  onToggleOverlay: (
+    key: "iucn" | "paleo" | "sandbox" | "extinct" | "traits"
+  ) => void;
   onLaunchTour: (tourId: string) => void;
   onOpenImportExport: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings: (tab?: "ai" | "packs") => void;
   onCreateWorkspace: (name: string) => void;
 }
 
@@ -39,6 +44,8 @@ export class CommandPaletteController {
   private list = document.getElementById("paletteList")!;
   private activeIndex = 0;
   private currentItems: PaletteAction[] = [];
+  private debounceTimer: number | null = null;
+  private latestSeq = 0;
 
   constructor(private deps: CommandPaletteDeps) {
     this.bindEvents();
@@ -59,37 +66,10 @@ export class CommandPaletteController {
     this.modal.classList.add("hidden");
   }
 
-  private buildActions(query: string): PaletteAction[] {
+  private buildStaticActions(query: string): PaletteAction[] {
     const q = query.trim();
     const actions: PaletteAction[] = [];
-    const nodes = this.deps.getAllNodes();
 
-    // Dynamic "compare A B" command
-    const cmpMatch = q.match(/^compare\s+(\S+)\s+(.+)$/i);
-    if (cmpMatch) {
-      const aTerm = cmpMatch[1].toLowerCase();
-      const bTerm = cmpMatch[2].toLowerCase();
-      const nodeA = nodes.find(
-        (n) =>
-          n.name.toLowerCase().includes(aTerm) ||
-          n.common.toLowerCase().includes(aTerm)
-      );
-      const nodeB = nodes.find(
-        (n) =>
-          n.name.toLowerCase().includes(bTerm) ||
-          n.common.toLowerCase().includes(bTerm)
-      );
-      if (nodeA && nodeB) {
-        actions.push({
-          id: "dyn-compare",
-          label: `Compare ${nodeA.name} vs ${nodeB.name}`,
-          category: "Compare",
-          run: () => this.deps.onCompareNodes(nodeA, nodeB),
-        });
-      }
-    }
-
-    // Dynamic "workspace <name>" create command
     const wsMatch = q.match(/^workspace\s+(.+)$/i);
     if (wsMatch && wsMatch[1].trim().length >= 2) {
       const wsName = wsMatch[1].trim();
@@ -102,17 +82,78 @@ export class CommandPaletteController {
     }
 
     const staticActions: PaletteAction[] = [
-      { id: "layout-spiral", label: "Layout: Logarithmic Spiral", category: "Layout", run: () => this.deps.onSwitchLayout("spiral") },
-      { id: "layout-cladogram", label: "Layout: Radial Cladogram", category: "Layout", run: () => this.deps.onSwitchLayout("cladogram") },
-      { id: "layout-chronogram", label: "Layout: Linear Chronogram", category: "Layout", run: () => this.deps.onSwitchLayout("chronogram") },
-      { id: "layout-sunburst", label: "Layout: Sunburst / Icicle", category: "Layout", run: () => this.deps.onSwitchLayout("sunburst") },
-      { id: "tog-iucn", label: "Toggle IUCN Conservation Overlay", category: "Overlay", run: () => this.deps.onToggleOverlay("iucn") },
-      { id: "tog-paleo", label: "Toggle Paleo-Map Drawer", category: "Overlay", run: () => this.deps.onToggleOverlay("paleo") },
-      { id: "tog-sandbox", label: "Toggle What-If Extinction Sandbox", category: "Overlay", run: () => this.deps.onToggleOverlay("sandbox") },
-      { id: "tog-extinct", label: "Toggle Extinct Branches", category: "Overlay", run: () => this.deps.onToggleOverlay("extinct") },
-      { id: "tog-traits", label: "Toggle Synapomorphy Trait Badges", category: "Overlay", run: () => this.deps.onToggleOverlay("traits") },
-      { id: "imp-exp", label: "Import Newick / JSON or Export SVG / PNG", category: "Data", run: () => this.deps.onOpenImportExport() },
-      { id: "settings", label: "Open AI Router & TTS Settings", category: "Settings", run: () => this.deps.onOpenSettings() },
+      {
+        id: "open-packs",
+        label: "Manage Tree Packs (2.35M+ Open Tree of Life)",
+        category: "Packs",
+        run: () => this.deps.onOpenSettings("packs"),
+      },
+      {
+        id: "layout-spiral",
+        label: "Layout: Logarithmic Spiral",
+        category: "Layout",
+        run: () => this.deps.onSwitchLayout("spiral"),
+      },
+      {
+        id: "layout-cladogram",
+        label: "Layout: Radial Cladogram",
+        category: "Layout",
+        run: () => this.deps.onSwitchLayout("cladogram"),
+      },
+      {
+        id: "layout-chronogram",
+        label: "Layout: Linear Chronogram",
+        category: "Layout",
+        run: () => this.deps.onSwitchLayout("chronogram"),
+      },
+      {
+        id: "layout-sunburst",
+        label: "Layout: Sunburst / Icicle",
+        category: "Layout",
+        run: () => this.deps.onSwitchLayout("sunburst"),
+      },
+      {
+        id: "tog-iucn",
+        label: "Toggle IUCN Conservation Overlay",
+        category: "Overlay",
+        run: () => this.deps.onToggleOverlay("iucn"),
+      },
+      {
+        id: "tog-paleo",
+        label: "Toggle Paleo-Map Drawer",
+        category: "Overlay",
+        run: () => this.deps.onToggleOverlay("paleo"),
+      },
+      {
+        id: "tog-sandbox",
+        label: "Toggle What-If Extinction Sandbox",
+        category: "Overlay",
+        run: () => this.deps.onToggleOverlay("sandbox"),
+      },
+      {
+        id: "tog-extinct",
+        label: "Toggle Extinct Branches",
+        category: "Overlay",
+        run: () => this.deps.onToggleOverlay("extinct"),
+      },
+      {
+        id: "tog-traits",
+        label: "Toggle Synapomorphy Trait Badges",
+        category: "Overlay",
+        run: () => this.deps.onToggleOverlay("traits"),
+      },
+      {
+        id: "imp-exp",
+        label: "Import Newick / JSON or Export SVG / PNG",
+        category: "Data",
+        run: () => this.deps.onOpenImportExport(),
+      },
+      {
+        id: "settings",
+        label: "Open AI Router & TTS Settings",
+        category: "Settings",
+        run: () => this.deps.onOpenSettings("ai"),
+      },
       ...DEEP_TIME_TOURS.map((t) => ({
         id: `tour-${t.id}`,
         label: `Tour: ${t.title}`,
@@ -127,34 +168,130 @@ export class CommandPaletteController {
       }
     }
 
-    const taxonMatches = nodes
-      .map((n) => ({
-        node: n,
-        score: Math.max(
-          fuzzyScore(n.name, q),
-          n.common ? fuzzyScore(n.common, q) : 0
-        ),
-      }))
-      .filter((x) => x.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 12);
-
-    for (const m of taxonMatches) {
-      actions.push({
-        id: `taxon-${m.node.pathKey}`,
-        label: m.node.common
-          ? `${m.node.name} (${m.node.common})`
-          : m.node.name,
-        category: m.node.rank,
-        run: () => this.deps.onJumpToNode(m.node),
-      });
-    }
-
-    return actions.slice(0, 16);
+    return actions;
   }
 
   private render(query: string): void {
-    this.currentItems = this.buildActions(query);
+    const q = query.trim();
+    const actions = this.buildStaticActions(q);
+
+    // Local compare fallback if not Tauri or immediate match exists
+    const cmpMatch = q.match(/^compare\s+(\S+)\s+(.+)$/i);
+    if (cmpMatch && !isTauriRuntime()) {
+      const nodes = this.deps.getAllNodes();
+      const aTerm = cmpMatch[1].toLowerCase();
+      const bTerm = cmpMatch[2].toLowerCase();
+      const nodeA = nodes.find(
+        (n) =>
+          n.name.toLowerCase().includes(aTerm) ||
+          n.common.toLowerCase().includes(aTerm)
+      );
+      const nodeB = nodes.find(
+        (n) =>
+          n.name.toLowerCase().includes(bTerm) ||
+          n.common.toLowerCase().includes(bTerm)
+      );
+      if (nodeA && nodeB) {
+        actions.unshift({
+          id: "dyn-compare",
+          label: `Compare ${nodeA.name} vs ${nodeB.name}`,
+          category: "Compare",
+          run: () => this.deps.onCompareNodes(nodeA, nodeB),
+        });
+      }
+    }
+
+    if (!isTauriRuntime()) {
+      const nodes = this.deps.getAllNodes();
+      const taxonMatches = nodes
+        .map((n) => ({
+          node: n,
+          score: Math.max(
+            fuzzyScore(n.name, q),
+            n.common ? fuzzyScore(n.common, q) : 0
+          ),
+        }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 12);
+
+      for (const m of taxonMatches) {
+        actions.push({
+          id: `taxon-${m.node.pathKey}`,
+          label: m.node.common
+            ? `${m.node.name} (${m.node.common})`
+            : m.node.name,
+          category: m.node.rank,
+          run: () => this.deps.onJumpToNode(m.node),
+        });
+      }
+      this.paintItems(actions.slice(0, 18));
+      return;
+    }
+
+    // Immediate paint with static actions while FTS5 runs (80ms debounced)
+    this.paintItems(actions.slice(0, 14));
+    if (this.debounceTimer !== null) {
+      window.clearTimeout(this.debounceTimer);
+    }
+    this.debounceTimer = window.setTimeout(() => {
+      this.debounceTimer = null;
+      void this.augmentWithFts(q);
+    }, 80);
+  }
+
+  private async augmentWithFts(q: string): Promise<void> {
+    const seq = ++this.latestSeq;
+    const actions = this.buildStaticActions(q);
+
+    try {
+      const cmpMatch = q.match(/^compare\s+(\S+)\s+(.+)$/i);
+      if (cmpMatch) {
+        const [hitsA, hitsB] = await Promise.all([
+          searchTaxaFts(cmpMatch[1], 1),
+          searchTaxaFts(cmpMatch[2], 1),
+        ]);
+        if (seq !== this.latestSeq) return;
+        if (hitsA[0] && hitsB[0] && this.deps.onCompareHits) {
+          const a = hitsA[0];
+          const b = hitsB[0];
+          actions.unshift({
+            id: `dyn-cmp-${a.id}-${b.id}`,
+            label: `Compare ${a.scientific_name} vs ${b.scientific_name}`,
+            category: "MRCA",
+            run: () => this.deps.onCompareHits?.(a, b),
+          });
+        }
+      }
+
+      if (q.length > 0 && !cmpMatch && !q.toLowerCase().startsWith("workspace ")) {
+        const hits = await searchTaxaFts(q, 12);
+        if (seq !== this.latestSeq) return;
+        for (const h of hits) {
+          const countLabel =
+            h.leaf_count > 1 ? ` · ${h.leaf_count.toLocaleString()} spp.` : "";
+          actions.push({
+            id: `fts-${h.id}`,
+            label: h.common_name
+              ? `${h.scientific_name} (${h.common_name})${countLabel}`
+              : `${h.scientific_name}${countLabel}`,
+            category: h.extinct ? `${h.rank} †` : h.rank,
+            run: () => {
+              if (this.deps.onJumpToTaxonHit) {
+                this.deps.onJumpToTaxonHit(h);
+              }
+            },
+          });
+        }
+      }
+      this.paintItems(actions.slice(0, 18));
+    } catch {
+      // Fallback already painted
+    }
+  }
+
+  private paintItems(items: PaletteAction[]): void {
+    this.currentItems = items;
     this.activeIndex = 0;
     this.list.innerHTML = "";
 

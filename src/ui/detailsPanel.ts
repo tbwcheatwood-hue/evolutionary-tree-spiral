@@ -8,6 +8,7 @@ import {
 import { getLineage } from "../engine/tree";
 import {
   compareMolecularMarkers,
+  getTaxonChildren,
   getTaxonSilhouette,
   importFastaSequences,
   loadFieldNote,
@@ -15,7 +16,7 @@ import {
   saveFieldNote,
 } from "../services/tauriApi";
 import { appState, notifyState, updateSandbox } from "../state";
-import type { IucnCode, TaxonNode } from "../types";
+import type { IucnCode, TaxonNode, TaxonRow } from "../types";
 import type { AiPanel } from "./aiPanel";
 import { showToast } from "./toast";
 
@@ -80,7 +81,8 @@ export class DetailsPanelController {
   constructor(
     private aiPanel: AiPanel,
     private onSelectNode: (node: TaxonNode) => void,
-    private onMetadataUpdated: () => void
+    private onMetadataUpdated: () => void,
+    private onJumpToTaxonId?: (taxonId: number) => void
   ) {
     this.bindEvents();
   }
@@ -132,9 +134,9 @@ export class DetailsPanelController {
     const isPruned = appState.sandbox.prunedPathKeys.has(node.pathKey);
     this.pruneNodeBtn.textContent = isPruned ? "Restore Clade" : "Prune (Extinct)";
 
-    // Children list
+    // Children list (live streamed children OR Rust DB children for collapsed buds)
     this.childrenList.innerHTML = "";
-    if (node.children.length === 0) {
+    if (node.children.length === 0 && (!node.isBud || !node.taxonId || node.taxonId <= 0)) {
       this.childrenTitle.textContent = "Terminal Species";
       if (node.parent) {
         const upBtn = document.createElement("button");
@@ -153,6 +155,9 @@ export class DetailsPanelController {
         upBtn.onclick = () => this.onSelectNode(parentNode);
         this.childrenList.appendChild(upBtn);
       }
+    } else if (node.children.length === 0 && node.isBud && node.taxonId && node.taxonId > 0) {
+      this.childrenTitle.textContent = `Sub-clades (${node.speciesCount.toLocaleString()} spp. — Loading...)`;
+      void this.loadBudChildren(node);
     } else {
       const nextRank = RANKS[node.rankIndex + 1] || "Clade";
       this.childrenTitle.textContent = `${nextRank} Branches (${node.children.length})`;
@@ -178,7 +183,7 @@ export class DetailsPanelController {
 
         const meta = document.createElement("span");
         meta.className = "child-meta";
-        meta.textContent = `${c.speciesCount} sp.`;
+        meta.textContent = `${c.speciesCount.toLocaleString()} sp.`;
 
         btn.appendChild(left);
         btn.appendChild(meta);
@@ -192,6 +197,38 @@ export class DetailsPanelController {
     void this.loadCurrentFieldNote(node);
     if (this.activeTab === "molecular") {
       void this.runMolecularDiff();
+    }
+  }
+
+  private async loadBudChildren(node: TaxonNode): Promise<void> {
+    if (!node.taxonId || node.taxonId <= 0) return;
+    const tid = node.taxonId;
+    try {
+      const rows: TaxonRow[] = await getTaxonChildren(tid, 40);
+      if (this.currentNode?.taxonId !== tid) return;
+      this.childrenTitle.textContent = `Sub-clades (${rows.length}${node.speciesCount > rows.length ? "+" : ""})`;
+      this.childrenList.innerHTML = "";
+      for (const r of rows) {
+        const btn = document.createElement("button");
+        btn.className = "child-btn";
+        const left = document.createElement("span");
+        left.appendChild(document.createTextNode(r.scientific_name));
+        if (r.common_name) {
+          const small = document.createElement("small");
+          small.style.color = "#8b949e";
+          small.textContent = ` (${r.common_name})`;
+          left.appendChild(small);
+        }
+        const meta = document.createElement("span");
+        meta.className = "child-meta";
+        meta.textContent = `${r.leaf_count.toLocaleString()} sp.`;
+        btn.appendChild(left);
+        btn.appendChild(meta);
+        btn.onclick = () => this.onJumpToTaxonId?.(r.id);
+        this.childrenList.appendChild(btn);
+      }
+    } catch {
+      this.childrenTitle.textContent = "Collapsed Bud";
     }
   }
 

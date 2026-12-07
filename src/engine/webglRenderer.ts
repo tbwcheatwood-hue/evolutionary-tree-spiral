@@ -31,22 +31,23 @@ export function hexToRgbNorm(hex: string): [number, number, number] {
   ];
 }
 
+// Vertices are uploaded pre-centered relative to camera (aRelPos = worldPos - camPos in Float64)
+// so deep zoom up to 10,000,000x remains jitter-free in WebGL2 Float32 shaders.
 const NODE_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec2 aQuad;
-layout(location = 1) in vec2 aPos;
+layout(location = 1) in vec2 aRelPos;
 layout(location = 2) in float aRadius;
 layout(location = 3) in vec4 aColor;
 
 uniform vec2 uResolution;
-uniform vec2 uCamPos;
 uniform float uZoom;
 
 out vec2 vLocal;
 out vec4 vColor;
 
 void main() {
-  vec2 screen = (aPos - uCamPos) * uZoom + uResolution * 0.5 + aQuad * aRadius;
+  vec2 screen = aRelPos * uZoom + uResolution * 0.5 + aQuad * aRadius;
   vec2 ndc = (screen / uResolution) * 2.0 - 1.0;
   ndc.y = -ndc.y;
   gl_Position = vec4(ndc, 0.0, 1.0);
@@ -73,17 +74,16 @@ void main() {
 
 const LINE_VS = `#version 300 es
 precision highp float;
-layout(location = 0) in vec2 aPos;
+layout(location = 0) in vec2 aRelPos;
 layout(location = 1) in vec4 aColor;
 
 uniform vec2 uResolution;
-uniform vec2 uCamPos;
 uniform float uZoom;
 
 out vec4 vColor;
 
 void main() {
-  vec2 screen = (aPos - uCamPos) * uZoom + uResolution * 0.5;
+  vec2 screen = aRelPos * uZoom + uResolution * 0.5;
   vec2 ndc = (screen / uResolution) * 2.0 - 1.0;
   ndc.y = -ndc.y;
   gl_Position = vec4(ndc, 0.0, 1.0);
@@ -152,11 +152,9 @@ export class WebGL2Scene {
   private lineBuf: WebGLBuffer;
 
   private nodeResLoc: WebGLUniformLocation | null;
-  private nodeCamLoc: WebGLUniformLocation | null;
   private nodeZoomLoc: WebGLUniformLocation | null;
 
   private lineResLoc: WebGLUniformLocation | null;
-  private lineCamLoc: WebGLUniformLocation | null;
   private lineZoomLoc: WebGLUniformLocation | null;
 
   private nodeData = new Float32Array(0);
@@ -168,14 +166,11 @@ export class WebGL2Scene {
     this.lineProg = linkProgram(gl, LINE_VS, LINE_FS);
 
     this.nodeResLoc = gl.getUniformLocation(this.nodeProg, "uResolution");
-    this.nodeCamLoc = gl.getUniformLocation(this.nodeProg, "uCamPos");
     this.nodeZoomLoc = gl.getUniformLocation(this.nodeProg, "uZoom");
 
     this.lineResLoc = gl.getUniformLocation(this.lineProg, "uResolution");
-    this.lineCamLoc = gl.getUniformLocation(this.lineProg, "uCamPos");
     this.lineZoomLoc = gl.getUniformLocation(this.lineProg, "uZoom");
 
-    // Instanced quad VAO
     const nVao = gl.createVertexArray();
     const qBuf = gl.createBuffer();
     const iBuf = gl.createBuffer();
@@ -211,7 +206,6 @@ export class WebGL2Scene {
     gl.vertexAttribPointer(3, 4, gl.FLOAT, false, stride, 12);
     gl.vertexAttribDivisor(3, 1);
 
-    // Line VAO (x, y, r, g, b, a)
     gl.bindVertexArray(this.lineVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.lineBuf);
     const lStride = 6 * 4;
@@ -264,15 +258,16 @@ export class WebGL2Scene {
       let off = 0;
       for (let i = 0; i < lines.length; i++) {
         const seg = lines[i];
-        this.lineData[off++] = seg.x1;
-        this.lineData[off++] = seg.y1;
+        // Float64 camera subtraction BEFORE Float32 vertex upload
+        this.lineData[off++] = seg.x1 - camX;
+        this.lineData[off++] = seg.y1 - camY;
         this.lineData[off++] = seg.r;
         this.lineData[off++] = seg.g;
         this.lineData[off++] = seg.b;
         this.lineData[off++] = seg.a;
 
-        this.lineData[off++] = seg.x2;
-        this.lineData[off++] = seg.y2;
+        this.lineData[off++] = seg.x2 - camX;
+        this.lineData[off++] = seg.y2 - camY;
         this.lineData[off++] = seg.r;
         this.lineData[off++] = seg.g;
         this.lineData[off++] = seg.b;
@@ -281,7 +276,6 @@ export class WebGL2Scene {
 
       gl.useProgram(this.lineProg);
       gl.uniform2f(this.lineResLoc, logicalW, logicalH);
-      gl.uniform2f(this.lineCamLoc, camX, camY);
       gl.uniform1f(this.lineZoomLoc, zoom);
 
       gl.bindVertexArray(this.lineVao);
@@ -302,8 +296,9 @@ export class WebGL2Scene {
       let off = 0;
       for (let i = 0; i < nodes.length; i++) {
         const n = nodes[i];
-        this.nodeData[off++] = n.x;
-        this.nodeData[off++] = n.y;
+        // Float64 camera subtraction BEFORE Float32 vertex upload
+        this.nodeData[off++] = n.x - camX;
+        this.nodeData[off++] = n.y - camY;
         this.nodeData[off++] = n.radius;
         this.nodeData[off++] = n.r;
         this.nodeData[off++] = n.g;
@@ -313,7 +308,6 @@ export class WebGL2Scene {
 
       gl.useProgram(this.nodeProg);
       gl.uniform2f(this.nodeResLoc, logicalW, logicalH);
-      gl.uniform2f(this.nodeCamLoc, camX, camY);
       gl.uniform1f(this.nodeZoomLoc, zoom);
 
       gl.bindVertexArray(this.nodeVao);

@@ -1,6 +1,7 @@
 use crate::storage::{
-    read_species_from_path, species_file_path, validate_and_filter_species, write_species_to_path,
-    LineageRank, SpeciesRecord, DEFAULT_LM_BASE_URL,
+    db_path, open_db, query_taxon_by_name_in_conn, read_species_from_path, species_file_path,
+    upsert_custom_overlay, validate_and_filter_species, write_species_to_path, LineageRank,
+    SpeciesRecord, TaxonomyPackState, DEFAULT_LM_BASE_URL,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -452,6 +453,7 @@ pub async fn lm_chat_stream(
 #[tauri::command]
 pub async fn lm_expand_clade(
     app: AppHandle,
+    pack_state: tauri::State<'_, TaxonomyPackState>,
     base_url: String,
     api_key: Option<String>,
     model: String,
@@ -561,6 +563,34 @@ pub async fn lm_expand_clade(
 
     stored_custom.extend(accepted.clone());
     write_species_to_path(&path, &stored_custom)?;
+
+    // Also persist into user_data.db custom_taxa_overlays so AI branches survive pack hot-swaps
+    let parent_name = lineage
+        .last()
+        .map(|l| l.name.clone())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "LUCA".to_string());
+    let parent_ott_id = pack_state
+        .with_active_conn(&app, |conn, _| {
+            Ok(query_taxon_by_name_in_conn(conn, &parent_name)
+                .ok()
+                .flatten()
+                .and_then(|t| t.ott_id))
+        })
+        .ok()
+        .flatten();
+    if let Ok(udb) = db_path(&app) {
+        if let Ok(uconn) = open_db(&udb) {
+            for rec in &accepted {
+                let target_parent = if rec.genus.trim().eq_ignore_ascii_case(&parent_name) {
+                    parent_name.clone()
+                } else {
+                    parent_name.clone()
+                };
+                let _ = upsert_custom_overlay(&uconn, rec, &target_parent, parent_ott_id);
+            }
+        }
+    }
 
     Ok(ExpandCladeResult {
         added: accepted,

@@ -7,6 +7,7 @@ import {
   mergeSpecies,
 } from "./data/species";
 import { layoutRoot } from "./engine/layout";
+import { LodStreamController } from "./engine/lodStream";
 import { SpiralRenderer } from "./engine/renderer";
 import { computeSandboxStats } from "./engine/sandbox";
 import {
@@ -15,25 +16,37 @@ import {
   findNodeByPathKey,
 } from "./engine/tree";
 import {
+  getActivePackInfo,
+  getTaxonByName,
+  getTaxonChildren,
+  getTaxonLineage,
+  isTauriRuntime,
   listCachedConservation,
   loadConfig,
   loadCustomSpecies,
+  locateTaxonWorldCoords,
   saveCustomSpecies,
 } from "./services/tauriApi";
 import { appState, subscribeState, updateSandbox } from "./state";
 import type {
   IucnCode,
   LayoutMode,
+  PackInfo,
   SpeciesRecord,
   TaxonNode,
+  TaxonRow,
   WorkspaceStateSnapshot,
 } from "./types";
 import { AiPanel } from "./ui/aiPanel";
-import { renderBreadcrumbs } from "./ui/breadcrumbs";
+import {
+  renderBreadcrumbs,
+  renderBreadcrumbsFromRows,
+} from "./ui/breadcrumbs";
 import { CommandPaletteController } from "./ui/commandPalette";
 import { DetailsPanelController } from "./ui/detailsPanel";
 import { ImportExportModalController } from "./ui/importExportModal";
 import { renderLegend } from "./ui/legend";
+import { PackManagerController } from "./ui/packManager";
 import { PaleoMapDrawer } from "./ui/paleoMap";
 import { SearchController } from "./ui/search";
 import { SettingsModalController } from "./ui/settingsModal";
@@ -73,6 +86,7 @@ async function bootstrap(): Promise<void> {
   const breadcrumbsEl = document.getElementById("breadcrumbs")!;
   const legendEl = document.getElementById("legendCard")!;
   const speciesTotalBadge = document.getElementById("speciesTotalBadge")!;
+  const budPreviewTooltip = document.getElementById("budPreviewTooltip")!;
   const searchInput = document.getElementById(
     "searchInput"
   ) as HTMLInputElement;
@@ -99,43 +113,51 @@ async function bootstrap(): Promise<void> {
     document.querySelectorAll<HTMLButtonElement>("#layoutSwitcher .layout-btn")
   );
 
-  // Load persisted config, custom species, and cached conservation statuses
-  const [config, customSpecies, cachedConservation] = await Promise.all([
-    loadConfig().catch(() => ({
-      lm_base_url: "http://localhost:1234/v1",
-      selected_model: "",
-      temperature: 0.35,
-      profiles: [
-        {
-          id: "local-lmstudio",
-          name: "LM Studio (Local)",
-          provider: "lm_studio" as const,
-          base_url: "http://localhost:1234/v1",
-          api_key: "",
-          model: "",
-          temperature: 0.35,
+  // Load persisted config, custom species, cached conservation, and active taxonomy pack info
+  const [config, customSpecies, cachedConservation, initialPack] =
+    await Promise.all([
+      loadConfig().catch(() => ({
+        lm_base_url: "http://localhost:1234/v1",
+        selected_model: "",
+        temperature: 0.35,
+        profiles: [
+          {
+            id: "local-lmstudio",
+            name: "LM Studio (Local)",
+            provider: "lm_studio" as const,
+            base_url: "http://localhost:1234/v1",
+            api_key: "",
+            model: "",
+            temperature: 0.35,
+          },
+        ],
+        fast_profile_id: "local-lmstudio",
+        deep_profile_id: "local-lmstudio",
+        tts: {
+          enabled: false,
+          base_url: "http://127.0.0.1:8768",
+          voice: "father_fox",
+          speed: 1.0,
         },
-      ],
-      fast_profile_id: "local-lmstudio",
-      deep_profile_id: "local-lmstudio",
-      tts: {
-        enabled: false,
-        base_url: "http://localhost:8880/v1/audio/speech",
-        voice: "af_heart",
-        speed: 1.0,
-      },
-    })),
-    loadCustomSpecies().catch(() => [] as SpeciesRecord[]),
-    listCachedConservation().catch(() => []),
-  ]);
+        active_pack_id: "core",
+      })),
+      loadCustomSpecies().catch(() => [] as SpeciesRecord[]),
+      listCachedConservation().catch(() => []),
+      getActivePackInfo().catch(() => null),
+    ]);
 
   for (const c of cachedConservation) {
     appState.conservationMap.set(c.taxon_id.toLowerCase(), c);
   }
 
+  const useLodStreaming = isTauriRuntime();
+  let activePack: PackInfo | null = initialPack;
   let currentCustomSpecies: SpeciesRecord[] = customSpecies;
+  let focusNodeId: number | null = null;
+  let compareTaxonIds: number[] = [];
+  let activeTourNames: string[] = [];
 
-  const buildAndLayout = (speciesList: SpeciesRecord[]) => {
+  const buildLocalFallbackTree = (speciesList: SpeciesRecord[]) => {
     const built = buildTree(speciesList);
     layoutRoot(built.root, appState.layoutMode);
     appState.root = built.root;
@@ -144,22 +166,53 @@ async function bootstrap(): Promise<void> {
       0,
       speciesList.length - BASELINE_SPECIES.length
     );
-    speciesTotalBadge.textContent = `${built.root.speciesCount.toLocaleString()} Species`;
     return built;
   };
 
-  let { root, allNodes } = buildAndLayout(
+  let { root, allNodes } = buildLocalFallbackTree(
     mergeSpecies(BASELINE_SPECIES, currentCustomSpecies)
   );
   let selectedNode: TaxonNode = root;
 
+  const updateHudPackBadge = (visibleCount: number) => {
+    if (activePack) {
+      speciesTotalBadge.textContent = `${activePack.total_nodes.toLocaleString()} taxa · LOD ${visibleCount.toLocaleString()} visible`;
+    } else {
+      speciesTotalBadge.textContent = `${root.speciesCount.toLocaleString()} Species`;
+    }
+  };
+  updateHudPackBadge(allNodes.length);
   renderIucnLegend();
 
-  // Declare mutable refs needed across mutually referencing controllers
   let detailsPanel: DetailsPanelController;
   let paleoDrawer: PaleoMapDrawer;
   let searchCtrl: SearchController;
   let timeScrubber: TimeScrubberController;
+  let lodStreamer: LodStreamController | null = null;
+  const budChildrenCache = new Map<number, TaxonRow[]>();
+  let hoveredBudTaxonId: number | null = null;
+
+  const updateBreadcrumbsForNode = (node: TaxonNode) => {
+    if (useLodStreaming && node.taxonId && node.taxonId > 0) {
+      void getTaxonLineage(node.taxonId)
+        .then((rows) => {
+          if (selectedNode.taxonId === node.taxonId && rows.length > 0) {
+            renderBreadcrumbsFromRows(breadcrumbsEl, rows, (tid) => {
+              void flyToTaxonById(tid);
+            });
+          }
+        })
+        .catch(() => {
+          renderBreadcrumbs(breadcrumbsEl, node, (target) =>
+            renderer.fitToNode(target)
+          );
+        });
+    } else {
+      renderBreadcrumbs(breadcrumbsEl, node, (target) =>
+        renderer.fitToNode(target)
+      );
+    }
+  };
 
   const renderer = new SpiralRenderer(
     glCanvas,
@@ -170,9 +223,10 @@ async function bootstrap(): Promise<void> {
     (node) => {
       selectedNode = node;
       appState.selectedPathKey = node.pathKey;
-      renderBreadcrumbs(breadcrumbsEl, node, (target) =>
-        renderer.fitToNode(target)
-      );
+      if (node.taxonId && node.taxonId > 0) {
+        focusNodeId = node.taxonId;
+      }
+      updateBreadcrumbsForNode(node);
       detailsPanel.update(node);
       if (appState.showPaleoMap) {
         void paleoDrawer.loadForTaxon(node.name);
@@ -180,8 +234,150 @@ async function bootstrap(): Promise<void> {
     }
   );
 
+  const flyToTaxonById = async (taxonId: number): Promise<void> => {
+    const existing = allNodes.find((n) => n.taxonId === taxonId);
+    if (!useLodStreaming) {
+      if (existing) renderer.fitToNode(existing);
+      return;
+    }
+
+    focusNodeId = taxonId;
+    try {
+      const loc = await locateTaxonWorldCoords(taxonId, appState.layoutMode);
+      if (loc) {
+        renderer.flyToWorldCoords(
+          loc.x,
+          loc.y,
+          loc.radius,
+          existing ?? undefined
+        );
+        triggerLodQuery(true);
+        if (!existing && loc.taxon) {
+          // Details & breadcrumbs refresh when the immediate LOD batch returns
+          renderBreadcrumbsFromRows(breadcrumbsEl, loc.lineage, (tid) => {
+            void flyToTaxonById(tid);
+          });
+        }
+        return;
+      }
+    } catch {
+      // fallback below
+    }
+    if (existing) {
+      renderer.fitToNode(existing);
+    }
+  };
+
+  const triggerLodQuery = (immediate = false) => {
+    if (!lodStreamer) return;
+    const cam = renderer.getCamera();
+    lodStreamer.scheduleViewportQuery(
+      {
+        layout: appState.layoutMode,
+        camX: cam.x,
+        camY: cam.y,
+        viewportW: window.innerWidth,
+        viewportH: window.innerHeight,
+        zoom: cam.zoom,
+        showExtinct: appState.showExtinct,
+        focusNodeId,
+        compareIds: compareTaxonIds,
+        tourTaxonNames: activeTourNames,
+      },
+      immediate
+    );
+  };
+
+  if (useLodStreaming) {
+    lodStreamer = new LodStreamController({
+      onBatchApplied: (lodRoot, lodNodes, packInfo) => {
+        activePack = packInfo;
+        root = lodRoot;
+        allNodes = lodNodes;
+        appState.root = lodRoot;
+        appState.allNodes = lodNodes;
+        renderer.setLodBatch(lodRoot, lodNodes);
+
+        if (focusNodeId) {
+          const focused = lodNodes.find((n) => n.taxonId === focusNodeId);
+          if (focused && selectedNode.taxonId !== focused.taxonId) {
+            selectedNode = focused;
+            appState.selectedPathKey = focused.pathKey;
+            updateBreadcrumbsForNode(focused);
+            detailsPanel.update(focused);
+          }
+        }
+        renderLegend(legendEl, lodNodes, (n) => renderer.fitToNode(n));
+        updateHudPackBadge(lodNodes.length);
+      },
+      onError: () => {
+        // Keep current rendered frame on transient error
+      },
+    });
+
+    renderer.setLodCallbacks({
+      lodMode: true,
+      onViewportChange: (_cam, immediate) => triggerLodQuery(immediate),
+      onHoverBud: (node, sx, sy) => {
+        if (!node || !node.taxonId || node.taxonId <= 0) {
+          hoveredBudTaxonId = null;
+          budPreviewTooltip.classList.add("hidden");
+          return;
+        }
+        const tid = node.taxonId;
+        budPreviewTooltip.style.left = `${Math.min(window.innerWidth - 270, sx + 14)}px`;
+        budPreviewTooltip.style.top = `${Math.min(window.innerHeight - 130, sy + 14)}px`;
+        budPreviewTooltip.classList.remove("hidden");
+
+        if (hoveredBudTaxonId === tid && budChildrenCache.has(tid)) {
+          return;
+        }
+        hoveredBudTaxonId = tid;
+
+        const paintPreview = (children: TaxonRow[]) => {
+          if (hoveredBudTaxonId !== tid) return;
+          const topList = children
+            .slice(0, 4)
+            .map(
+              (c) =>
+                `<div>• <strong>${c.scientific_name}</strong> (${c.leaf_count.toLocaleString()} spp.)</div>`
+            )
+            .join("");
+          budPreviewTooltip.innerHTML = `<div style="font-weight:700;margin-bottom:3px">${node.name} · ${node.speciesCount.toLocaleString()} spp.</div>${topList || "<div>Click to zoom &amp; expand</div>"}`;
+        };
+
+        const cached = budChildrenCache.get(tid);
+        if (cached) {
+          paintPreview(cached);
+        } else {
+          budPreviewTooltip.innerHTML = `<strong>${node.name}</strong> · ${node.speciesCount.toLocaleString()} spp.<br/><span style="color:#8b949e">Loading sub-clades...</span>`;
+          void getTaxonChildren(tid, 4).then((rows) => {
+            budChildrenCache.set(tid, rows);
+            paintPreview(rows);
+          });
+        }
+      },
+    });
+  }
+
   const settingsModal = new SettingsModalController(config, () => {
     aiPanel.syncConnectionState();
+  });
+
+  const packManager = new PackManagerController((packInfo) => {
+    activePack = packInfo;
+    focusNodeId = null;
+    compareTaxonIds = [];
+    budChildrenCache.clear();
+    lodStreamer?.clearCache();
+    renderer.setCameraDirect(0, 0, 1.0);
+    updateHudPackBadge(allNodes.length);
+    triggerLodQuery(true);
+  });
+  settingsModal.attachPackManager(packManager);
+
+  speciesTotalBadge.addEventListener("click", () => {
+    settingsModal.open("packs");
   });
 
   const applyCustomTreeUpdate = (
@@ -189,31 +385,34 @@ async function bootstrap(): Promise<void> {
     focusParentPathKey?: string
   ) => {
     currentCustomSpecies = allCustom;
-    const rebuilt = buildAndLayout(
+    if (useLodStreaming) {
+      triggerLodQuery(true);
+      return;
+    }
+    const rebuilt = buildLocalFallbackTree(
       mergeSpecies(BASELINE_SPECIES, currentCustomSpecies)
     );
     root = rebuilt.root;
     allNodes = rebuilt.allNodes;
-
     const nextSelected =
       (focusParentPathKey
         ? findNodeByPathKey(allNodes, focusParentPathKey)
         : null) ??
       findNodeByPathKey(allNodes, appState.selectedPathKey) ??
       root;
-
     selectedNode = nextSelected;
     renderer.setTree(root, allNodes, selectedNode);
     searchCtrl.setNodes(allNodes);
     renderLegend(legendEl, allNodes, (n) => renderer.fitToNode(n));
     renderer.fitToNode(selectedNode);
+    updateHudPackBadge(allNodes.length);
   };
 
   const aiPanel = new AiPanel({
     getState: () => settingsModal.getState(),
     getAllNodes: () => allNodes,
     onRetryConnection: () => settingsModal.checkConnection(),
-    onOpenSettings: () => settingsModal.open(),
+    onOpenSettings: () => settingsModal.open("ai"),
     onBranchExpanded: (allCustom, addedCount, parentNode) => {
       showToast(
         `Merged ${addedCount} new taxa under ${parentNode.name}`,
@@ -224,7 +423,9 @@ async function bootstrap(): Promise<void> {
     onHighlightComparison: (target, mrca) => {
       appState.comparePathKey = target?.pathKey ?? null;
       appState.mrcaPathKey = mrca?.pathKey ?? null;
+      compareTaxonIds = target?.taxonId ? [target.taxonId] : [];
       renderer.setComparisonHighlight(target, mrca);
+      if (useLodStreaming) triggerLodQuery(true);
     },
     onNavigateToNode: (node) => renderer.fitToNode(node),
     onComparisonTargetChanged: (target, mrca) => {
@@ -235,8 +436,9 @@ async function bootstrap(): Promise<void> {
   detailsPanel = new DetailsPanelController(
     aiPanel,
     (node) => renderer.fitToNode(node),
-    () => {
-      // Conservation or silhouette cache updated -> canvas reflects IUCN tints on next frame
+    () => {},
+    (taxonId) => {
+      void flyToTaxonById(taxonId);
     }
   );
 
@@ -257,7 +459,18 @@ async function bootstrap(): Promise<void> {
     () => settingsModal.getState().config,
     (node, mya) => {
       timeScrubber.setMya(mya);
-      renderer.fitToNode(node);
+      if (useLodStreaming && node.name) {
+        activeTourNames = [node.name];
+        void getTaxonByName(node.name).then((row) => {
+          if (row) {
+            void flyToTaxonById(row.id);
+          } else {
+            renderer.fitToNode(node);
+          }
+        });
+      } else {
+        renderer.fitToNode(node);
+      }
     }
   );
 
@@ -268,6 +481,9 @@ async function bootstrap(): Promise<void> {
       b.classList.toggle("active", b.dataset.layout === mode);
     }
     renderer.morphToLayout(mode);
+    if (useLodStreaming) {
+      triggerLodQuery(true);
+    }
   };
 
   const syncSandboxUi = () => {
@@ -324,6 +540,9 @@ async function bootstrap(): Promise<void> {
     } else if (key === "extinct") {
       appState.showExtinct = !appState.showExtinct;
       toggleExtinctBtn.classList.toggle("active", appState.showExtinct);
+      if (useLodStreaming) {
+        triggerLodQuery(true);
+      }
     } else if (key === "traits") {
       appState.showTraits = !appState.showTraits;
       toggleTraitsBtn.classList.toggle("active", appState.showTraits);
@@ -367,12 +586,12 @@ async function bootstrap(): Promise<void> {
     }
     timeScrubber.setMya(snap.timeMya ?? 0);
 
-    const target =
-      findNodeByPathKey(allNodes, snap.selectedPathKey) ?? root;
+    const target = findNodeByPathKey(allNodes, snap.selectedPathKey) ?? root;
     selectedNode = target;
     appState.selectedPathKey = target.pathKey;
     renderer.setCameraDirect(snap.camX, snap.camY, snap.camZoom);
-    renderBreadcrumbs(breadcrumbsEl, target, (n) => renderer.fitToNode(n));
+    triggerLodQuery(true);
+    updateBreadcrumbsForNode(target);
     detailsPanel.update(target);
 
     if (snap.comparePathKey) {
@@ -409,15 +628,23 @@ async function bootstrap(): Promise<void> {
   const commandPalette = new CommandPaletteController({
     getAllNodes: () => allNodes,
     onJumpToNode: (n) => renderer.fitToNode(n),
+    onJumpToTaxonHit: (hit) => {
+      void flyToTaxonById(hit.id);
+    },
     onCompareNodes: (a, b) => {
       renderer.fitToNode(a);
       void aiPanel.compareWith(b);
+    },
+    onCompareHits: (a, b) => {
+      compareTaxonIds = [a.id, b.id];
+      void flyToTaxonById(a.id);
+      void aiPanel.compareByIds(a.id, b.id);
     },
     onSwitchLayout: (mode) => switchLayout(mode),
     onToggleOverlay: (key) => toggleOverlay(key),
     onLaunchTour: (tourId) => toursCtrl.startTour(tourId),
     onOpenImportExport: () => importExportModal.open(),
-    onOpenSettings: () => settingsModal.open(),
+    onOpenSettings: (tab) => settingsModal.open(tab ?? "ai"),
     onCreateWorkspace: (name) => {
       void workspacesCtrl.createWorkspaceByName(name);
     },
@@ -427,14 +654,16 @@ async function bootstrap(): Promise<void> {
     searchInput,
     searchResults,
     allNodes,
-    (node) => renderer.fitToNode(node)
+    (node) => renderer.fitToNode(node),
+    (hit) => {
+      void flyToTaxonById(hit.id);
+    }
   );
 
   renderLegend(legendEl, allNodes, (node) => renderer.fitToNode(node));
   renderBreadcrumbs(breadcrumbsEl, root, (node) => renderer.fitToNode(node));
   detailsPanel.update(root);
 
-  // Bind UI toolbar controls
   for (const btn of layoutBtns) {
     btn.addEventListener("click", () => {
       const mode = (btn.dataset.layout as LayoutMode) || "spiral";
@@ -451,7 +680,7 @@ async function bootstrap(): Promise<void> {
   openPaletteBtn.addEventListener("click", () => commandPalette.open());
   openToursBtn.addEventListener("click", () => {
     const first = findNodeByName(allNodes, "LUCA");
-    if (first) {
+    if (first || useLodStreaming) {
       toursCtrl.startTour("luca");
     }
   });
@@ -479,9 +708,11 @@ async function bootstrap(): Promise<void> {
     .addEventListener("click", () => renderer.zoomBy(1 / 1.4));
   document
     .getElementById("resetBtn")!
-    .addEventListener("click", () => renderer.resetToRoot());
+    .addEventListener("click", () => {
+      focusNodeId = null;
+      renderer.resetToRoot();
+    });
 
-  // Global keyboard shortcuts
   window.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
@@ -508,7 +739,11 @@ async function bootstrap(): Promise<void> {
     }
 
     const activeTag = document.activeElement?.tagName.toLowerCase();
-    if (activeTag === "input" || activeTag === "textarea" || activeTag === "select") {
+    if (
+      activeTag === "input" ||
+      activeTag === "textarea" ||
+      activeTag === "select"
+    ) {
       return;
     }
 
@@ -517,12 +752,15 @@ async function bootstrap(): Promise<void> {
     } else if (e.key === "-" || e.key === "_") {
       renderer.zoomBy(1 / 1.35);
     } else if (e.key === "Escape") {
+      focusNodeId = null;
       renderer.resetToRoot();
     }
   });
 
-  // Start renderer & async subsystems
   renderer.start();
+  if (useLodStreaming) {
+    triggerLodQuery(true);
+  }
   await Promise.allSettled([
     settingsModal.checkConnection(),
     workspacesCtrl.init(),

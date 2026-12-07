@@ -150,6 +150,31 @@ body {
   letter-spacing: 0;
 }
 
+.badge-btn {
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.badge-btn:hover {
+  background: rgba(132, 204, 22, 0.25);
+  border-color: var(--accent-2);
+}
+
+.bud-preview-tooltip {
+  position: fixed;
+  z-index: 45;
+  pointer-events: none;
+  background: rgba(12, 16, 26, 0.96);
+  border: 1px solid var(--panel-border-strong);
+  border-radius: 8px;
+  padding: 8px 10px;
+  min-width: 190px;
+  max-width: 280px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.72);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .layout-switcher {
   display: inline-flex;
   background: rgba(8, 10, 15, 0.65);
@@ -361,13 +386,27 @@ body {
   top: calc(100% + 6px);
   left: 0;
   right: 0;
-  max-height: 290px;
+  max-height: 310px;
   overflow-y: auto;
   background: var(--panel-solid);
   border: 1px solid var(--panel-border-strong);
   border-radius: var(--radius);
   box-shadow: 0 16px 36px rgba(0, 0, 0, 0.72);
   z-index: 40;
+  display: none;
+}
+
+.search-results.open {
+  display: block;
+}
+
+.search-item-name.italic {
+  font-style: italic;
+}
+
+.search-item-sub {
+  font-size: 10.5px;
+  color: var(--muted);
 }
 
 .search-item {
@@ -1402,6 +1441,141 @@ body {
 .tts-test-row {
   display: flex;
   justify-content: flex-start;
+}
+
+/* Tree Packs Modal Tab */
+.settings-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 8px 16px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.settings-tab-btn {
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 10px 8px;
+  cursor: pointer;
+}
+
+.settings-tab-btn.active {
+  color: #f5f3ff;
+  border-bottom-color: var(--accent);
+}
+
+.pack-active-card {
+  margin-top: 6px;
+  background: rgba(8, 10, 15, 0.72);
+  border: 1px solid rgba(132, 204, 22, 0.35);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pack-active-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.pack-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 7px;
+  font-size: 11px;
+}
+
+.pack-metrics-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pack-metrics-grid span {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.pack-actions-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 7px;
+  margin-top: 8px;
+}
+
+.pack-progress-wrap {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.pack-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.pack-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  transition: width 0.2s ease;
+}
+
+.pack-progress-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.pack-installed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.pack-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.pack-row.active {
+  border-color: var(--accent-2);
+  background: rgba(132, 204, 22, 0.08);
+}
+
+.pack-row-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pack-row-sub {
+  font-size: 10.5px;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+
+.pack-row-actions {
+  display: flex;
+  gap: 5px;
 }
 
 /* Command Palette */

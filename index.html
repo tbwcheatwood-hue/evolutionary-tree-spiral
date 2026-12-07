@@ -9,6 +9,7 @@
     <!-- Dual-layer Canvas Stack: WebGL2 instanced geometry + 2D crisp labels & silhouettes -->
     <canvas id="glCanvas" aria-label="Evolutionary Tree WebGL2 Renderer"></canvas>
     <canvas id="overlayCanvas" aria-label="Evolutionary Tree Overlay"></canvas>
+    <div id="budPreviewTooltip" class="bud-preview-tooltip hidden"></div>
 
     <!-- Top HUD Bar -->
     <header class="top-bar">
@@ -17,7 +18,7 @@
           <div class="brand-title">
             <span class="dot"></span>
             <span>Evolutionary Tree Spiral</span>
-            <span class="badge" id="speciesTotalBadge">54 Species</span>
+            <button class="badge badge-btn" id="speciesTotalBadge" type="button" title="Open Tree Packs Manager">54 Species</button>
           </div>
           <div class="layout-switcher" id="layoutSwitcher" role="group" aria-label="Tree Layout">
             <button type="button" class="layout-btn active" data-layout="spiral" title="Fractal Logarithmic Spiral">Spiral</button>
@@ -273,11 +274,17 @@
     <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="AI Router & TTS Settings">
       <div class="modal-card wide-modal">
         <div class="modal-head">
-          <h3>AI Router &amp; Voice Narration Settings</h3>
+          <h3>Settings &amp; Tree Packs</h3>
           <button id="settingsCloseBtn" class="icon-close-btn" type="button">✕</button>
         </div>
 
+        <div class="settings-tabs" role="tablist">
+          <button type="button" class="settings-tab-btn active" data-settings-tab="ai">AI Router &amp; Voice</button>
+          <button type="button" class="settings-tab-btn" data-settings-tab="packs">Tree Packs (2.35M+)</button>
+        </div>
+
         <div class="modal-body">
+          <div id="settingsAiTab">
           <div class="settings-section-title">
             <span>AI Endpoint Profiles</span>
             <div class="inline-btns">
@@ -358,6 +365,32 @@
           </div>
           <div class="tts-test-row">
             <button id="settingsTtsTestBtn" class="hud-btn" type="button">Test Voice Output</button>
+          </div>
+          </div>
+
+          <div id="settingsPacksTab" class="hidden">
+            <div class="settings-section-title"><span>Active Taxonomy Pack</span></div>
+            <div id="packActiveCard" class="pack-active-card">Loading active pack...</div>
+
+            <div class="pack-actions-grid">
+              <button id="packBuildOtlBtn" class="hud-btn active" type="button">Build Full Tree of Life (~2.35M)</button>
+              <button id="packImportBtn" class="hud-btn" type="button">Import .db / .db.zst / Newick</button>
+              <button id="packMergeFossilsBtn" class="hud-btn" type="button">Merge PBDB Fossil Pack</button>
+            </div>
+
+            <div id="packProgressWrap" class="pack-progress-wrap hidden">
+              <div class="pack-progress-track">
+                <div id="packProgressBar" class="pack-progress-fill" style="width: 0%"></div>
+              </div>
+              <div class="pack-progress-foot">
+                <span id="packProgressText" class="pack-progress-text">Preparing...</span>
+                <button id="packCancelBtn" class="mini-btn danger hidden" type="button">Cancel</button>
+              </div>
+            </div>
+
+            <div class="settings-divider"></div>
+            <div class="settings-section-title"><span>Installed Taxonomy Packs</span></div>
+            <div id="packInstalledList" class="pack-installed-list"></div>
           </div>
         </div>
 

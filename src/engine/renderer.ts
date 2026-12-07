@@ -28,7 +28,7 @@ import {
 } from "./webglRenderer";
 
 export const MIN_ZOOM = 0.45;
-export const MAX_ZOOM = 200000;
+export const MAX_ZOOM = 10_000_000;
 const MORPH_DURATION_MS = 450;
 
 function clamp01(v: number): number {
@@ -36,6 +36,7 @@ function clamp01(v: number): number {
 }
 
 function formatZoom(z: number): string {
+  if (z >= 1_000_000) return `${(z / 1_000_000).toFixed(2)}M×`;
   if (z >= 1000) return `${Math.round(z).toLocaleString()}×`;
   if (z >= 10) return `${z.toFixed(0)}×`;
   return `${z.toFixed(1)}×`;
@@ -86,6 +87,16 @@ export class SpiralRenderer {
   private activeTouches = new Map<number, { x: number; y: number }>();
   private prevPinchDist: number | null = null;
   private rafId: number | null = null;
+
+  private onViewportChange?: (cam: CameraState, immediate: boolean) => void;
+  private onHoverBud?: (
+    node: TaxonNode | null,
+    screenX: number,
+    screenY: number
+  ) => void;
+  private lastStreamCam = { x: NaN, y: NaN, zoom: NaN };
+  private cameraSettledNotified = true;
+  private isLodMode = false;
 
   constructor(
     glCanvas: HTMLCanvasElement,
@@ -179,6 +190,62 @@ export class SpiralRenderer {
     return new Promise((resolve) => out.toBlob(resolve, "image/png"));
   }
 
+  public setLodCallbacks(opts: {
+    onViewportChange?: (cam: CameraState, immediate: boolean) => void;
+    onHoverBud?: (
+      node: TaxonNode | null,
+      screenX: number,
+      screenY: number
+    ) => void;
+    lodMode?: boolean;
+  }): void {
+    this.onViewportChange = opts.onViewportChange;
+    this.onHoverBud = opts.onHoverBud;
+    if (opts.lodMode !== undefined) {
+      this.isLodMode = opts.lodMode;
+    }
+  }
+
+  public setLodBatch(newRoot: TaxonNode, newAllNodes: TaxonNode[]): void {
+    this.root = newRoot;
+    this.allNodes = newAllNodes;
+    const prevTid = this.selectedNode?.taxonId;
+    const prevKey = this.selectedNode?.pathKey;
+    const match =
+      (prevTid !== undefined
+        ? newAllNodes.find((n) => n.taxonId === prevTid)
+        : undefined) ??
+      (prevKey ? newAllNodes.find((n) => n.pathKey === prevKey) : undefined) ??
+      newRoot;
+    this.selectedNode = match;
+    this.hoveredNode = null;
+    this.rebuildQuadtree();
+  }
+
+  public flyToWorldCoords(
+    x: number,
+    y: number,
+    radius: number,
+    targetNode?: TaxonNode
+  ): void {
+    if (targetNode) {
+      this.selectedNode = targetNode;
+    }
+    this.cam.tx = x;
+    this.cam.ty = y;
+    const minDim = Math.min(this.width, this.height);
+    const desiredScreenR = minDim * 0.3;
+    this.cam.tzoom = Math.max(
+      MIN_ZOOM,
+      Math.min(MAX_ZOOM, desiredScreenR / Math.max(1e-5, radius))
+    );
+    this.cameraSettledNotified = false;
+    this.onViewportChange?.(this.cam, true);
+    if (targetNode) {
+      this.onSelectNode(targetNode);
+    }
+  }
+
   public setTree(
     newRoot: TaxonNode,
     newAllNodes: TaxonNode[],
@@ -196,6 +263,12 @@ export class SpiralRenderer {
   }
 
   public morphToLayout(mode: LayoutMode): void {
+    if (this.isLodMode) {
+      this.morphFrom = null;
+      this.morphTo = null;
+      this.onViewportChange?.(this.cam, true);
+      return;
+    }
     this.morphFrom = captureSnapshots(this.allNodes);
     this.morphTo = computeLayout(this.root, mode);
     this.morphStartMs = performance.now();
@@ -222,11 +295,14 @@ export class SpiralRenderer {
     this.cam.tx = node.x;
     this.cam.ty = node.y;
     const minDim = Math.min(this.width, this.height);
-    const desiredScreenR = minDim * (node.children.length === 0 ? 0.22 : 0.34);
+    const desiredScreenR =
+      minDim * (node.isBud ? 0.36 : node.children.length === 0 ? 0.22 : 0.34);
     this.cam.tzoom = Math.max(
       MIN_ZOOM,
-      Math.min(MAX_ZOOM, desiredScreenR / Math.max(6, node.radius))
+      Math.min(MAX_ZOOM, desiredScreenR / Math.max(1e-5, node.radius))
     );
+    this.cameraSettledNotified = false;
+    this.onViewportChange?.(this.cam, true);
     this.onSelectNode(node);
   }
 
@@ -235,6 +311,7 @@ export class SpiralRenderer {
       MIN_ZOOM,
       Math.min(MAX_ZOOM, this.cam.tzoom * factor)
     );
+    this.cameraSettledNotified = false;
   }
 
   public resetToRoot(): void {
@@ -279,7 +356,7 @@ export class SpiralRenderer {
    */
   private hitTest(sx: number, sy: number): TaxonNode | null {
     const w = this.screenToWorld(sx, sy);
-    const searchR = Math.max(36 / this.cam.zoom, 24);
+    const searchR = Math.max(48 / this.cam.zoom, 1e-8);
     const candidates = this.quadtree.queryRange({
       x: w.x,
       y: w.y,
@@ -293,14 +370,13 @@ export class SpiralRenderer {
     for (const item of candidates) {
       const node = item.data;
       if (!appState.showExtinct && node.extinct) continue;
-      if (node.mya !== null && node.mya < appState.timeMya && appState.timeMya > 0 && node.children.length === 0) {
-        // Leaf hasn't diverged yet at this timeMya, still allow clicking parent clades
+      if (node.mya !== null && node.mya < appState.timeMya && appState.timeMya > 0 && node.children.length === 0 && !node.isBud) {
         continue;
       }
       const sr = node.radius * this.cam.zoom;
-      if (sr < 3.5) continue;
+      if (sr < 1.5) continue;
       const p = this.worldToScreen(node.x, node.y);
-      const nodeDotR = Math.max(7, Math.min(28, sr * 0.24));
+      const nodeDotR = Math.max(9, Math.min(30, sr * 0.26));
       const d = Math.hypot(sx - p.x, sy - p.y);
       if (d <= nodeDotR && node.rankIndex >= bestDepth) {
         best = node;
@@ -325,9 +401,15 @@ export class SpiralRenderer {
       this.cam.ty = this.cam.y;
       this.lastMouseX = e.clientX;
       this.lastMouseY = e.clientY;
+      this.cameraSettledNotified = false;
     } else {
       this.hoveredNode = this.hitTest(mx, my);
       this.overlayCanvas.style.cursor = this.hoveredNode ? "pointer" : "grab";
+      if (this.hoveredNode?.isBud) {
+        this.onHoverBud?.(this.hoveredNode, e.clientX, e.clientY);
+      } else {
+        this.onHoverBud?.(null, e.clientX, e.clientY);
+      }
     }
   };
 
@@ -374,6 +456,7 @@ export class SpiralRenderer {
         this.cam.tzoom = nextZoom;
         this.cam.tx = wx - (mx - this.width * 0.5) / this.cam.tzoom;
         this.cam.ty = wy - (my - this.height * 0.5) / this.cam.tzoom;
+        this.cameraSettledNotified = false;
       },
       { passive: false }
     );
@@ -653,6 +736,19 @@ export class SpiralRenderer {
     const glLines: GlLineSegment[] = [];
     const glNodes: GlNodeInstance[] = [];
 
+    interface PendingLabel {
+      node: TaxonNode;
+      px: number;
+      py: number;
+      sr: number;
+      coreR: number;
+      labelAlpha: number;
+      colorHex: string;
+      pruned: boolean;
+      priority: number;
+    }
+    const pendingLabels: PendingLabel[] = [];
+
     const visit = (node: TaxonNode): void => {
       if (!appState.showExtinct && node.extinct) return;
 
@@ -838,6 +934,20 @@ export class SpiralRenderer {
           ctx.stroke();
         }
 
+        // Luminous fractal bud ring for collapsed clades (isBud)
+        if (node.isBud && (node.hiddenSpeciesCount ?? node.speciesCount) > 1) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.setLineDash([3, 3]);
+          ctx.arc(p.x, p.y, coreR + 6, 0, Math.PI * 2);
+          ctx.strokeStyle = colorHex;
+          ctx.lineWidth = 1.5;
+          ctx.globalAlpha = 0.78 * coreAlpha;
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.restore();
+        }
+
         if (isSelected || isHovered || isCompareTarget || isMrca) {
           ctx.beginPath();
           ctx.arc(p.x, p.y, coreR + 1, 0, Math.PI * 2);
@@ -875,54 +985,131 @@ export class SpiralRenderer {
         }
       }
 
-      // LOD Label
-      const fadeIn = clamp01((sr - 22) / 30);
+      // Queue LOD Label (with priority decluttering)
+      const fadeIn = node.isBud ? clamp01((sr - 10) / 18) : clamp01((sr - 22) / 30);
       const fadeOut =
-        node.children.length === 0
+        node.children.length === 0 || node.isBud
           ? 1
           : clamp01(1 - (sr - this.width * 0.55) / (this.width * 0.45));
       const labelAlpha = fadeIn * fadeOut * stateFade;
 
       if (labelAlpha > 0.05) {
-        const fontSize = Math.max(
-          10,
-          Math.min(16, 10 + Math.log2(Math.max(1, sr / 22)) * 1.5)
-        );
-        const isItalic = node.rankIndex >= 7;
-        ctx.font = `${isItalic ? "italic " : ""}600 ${fontSize.toFixed(1)}px ${
-          getComputedStyle(document.body).fontFamily
-        }`;
-        ctx.textAlign = "center";
-        ctx.textBaseline = "bottom";
-
-        const labelY = p.y - coreR - 5;
-        ctx.globalAlpha = labelAlpha * 0.95;
-        ctx.lineWidth = 3.2;
-        ctx.strokeStyle = "rgba(8, 10, 15, 0.88)";
-        ctx.strokeText(node.name, p.x, labelY);
-        ctx.fillStyle = pruned ? "#94a3b8" : "#f1f5f9";
-        ctx.fillText(node.name, p.x, labelY);
-
-        if (sr > 48) {
-          const trait = appState.showTraits
-            ? this.traitMap.get(node.name.toLowerCase())
-            : undefined;
-          const subText = trait
-            ? `◆ ${trait}`
-            : node.common
-              ? node.common
-              : node.rank.toUpperCase();
-          ctx.font = `500 ${(fontSize * 0.72).toFixed(1)}px ui-monospace, monospace`;
-          ctx.globalAlpha = labelAlpha * 0.75;
-          ctx.strokeText(subText, p.x, labelY + fontSize * 0.92);
-          ctx.fillStyle = trait ? "#84cc16" : colorHex;
-          ctx.fillText(subText, p.x, labelY + fontSize * 0.92);
-        }
+        const boost =
+          isSelected || isHovered || isCompareTarget || isMrca ? 1e9 : 0;
+        pendingLabels.push({
+          node,
+          px: p.x,
+          py: p.y,
+          sr,
+          coreR,
+          labelAlpha,
+          colorHex,
+          pruned,
+          priority: boost + sr + Math.log10(Math.max(1, node.speciesCount)) * 12,
+        });
       }
       ctx.globalAlpha = 1;
     };
 
     visit(this.root);
+
+    // Priority-sorted screen-space label & bud-pill decluttering
+    pendingLabels.sort((a, b) => b.priority - a.priority);
+    const placedRects: Array<{ x0: number; y0: number; x1: number; y1: number }> =
+      [];
+    const bodyFont = getComputedStyle(document.body).fontFamily;
+
+    for (const item of pendingLabels) {
+      const { node, px, py, sr, coreR, labelAlpha, colorHex, pruned } = item;
+      const fontSize = Math.max(
+        10,
+        Math.min(16, 10 + Math.log2(Math.max(1, sr / 20)) * 1.4)
+      );
+      const isItalic = node.rankIndex >= 7;
+      ctx.font = `${isItalic ? "italic " : ""}600 ${fontSize.toFixed(1)}px ${bodyFont}`;
+      const budCount = node.isBud
+        ? node.hiddenSpeciesCount ?? node.speciesCount
+        : 0;
+      const displayText =
+        node.isBud && budCount > 1
+          ? `${node.name} · ${budCount.toLocaleString()} spp.`
+          : node.name;
+      const metrics = ctx.measureText(displayText);
+      const w = metrics.width + (node.isBud ? 14 : 6);
+      const h = fontSize * 1.45 + (sr > 48 ? fontSize * 0.95 : 0);
+      const box = {
+        x0: px - w * 0.5,
+        y0: py - coreR - 5 - fontSize * 1.15,
+        x1: px + w * 0.5,
+        y1: py - coreR - 5 - fontSize * 1.15 + h,
+      };
+
+      const isPriority = item.priority >= 1e8;
+      if (!isPriority && placedRects.length > 0) {
+        let collides = false;
+        for (const r of placedRects) {
+          if (
+            box.x0 < r.x1 &&
+            box.x1 > r.x0 &&
+            box.y0 < r.y1 &&
+            box.y1 > r.y0
+          ) {
+            collides = true;
+            break;
+          }
+        }
+        if (collides) continue;
+      }
+      placedRects.push(box);
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "bottom";
+      const labelY = py - coreR - 5;
+
+      if (node.isBud && budCount > 1) {
+        const pillW = metrics.width + 14;
+        const pillH = fontSize + 7;
+        const rx = px - pillW * 0.5;
+        const ry = labelY - pillH + 2;
+        ctx.save();
+        ctx.globalAlpha = labelAlpha * 0.88;
+        ctx.fillStyle = "rgba(13, 17, 25, 0.88)";
+        ctx.strokeStyle = colorHex;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(rx, ry, pillW, pillH, 6);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#f1f5f9";
+        ctx.fillText(displayText, px, labelY);
+        ctx.restore();
+      } else {
+        ctx.globalAlpha = labelAlpha * 0.95;
+        ctx.lineWidth = 3.2;
+        ctx.strokeStyle = "rgba(8, 10, 15, 0.88)";
+        ctx.strokeText(displayText, px, labelY);
+        ctx.fillStyle = pruned ? "#94a3b8" : "#f1f5f9";
+        ctx.fillText(displayText, px, labelY);
+      }
+
+      if (sr > 48 && !(node.isBud && budCount > 1)) {
+        const trait = appState.showTraits
+          ? this.traitMap.get(node.name.toLowerCase())
+          : undefined;
+        const subText = trait
+          ? `◆ ${trait}`
+          : node.common
+            ? node.common
+            : node.rank.toUpperCase();
+        ctx.font = `500 ${(fontSize * 0.72).toFixed(1)}px ui-monospace, monospace`;
+        ctx.globalAlpha = labelAlpha * 0.75;
+        ctx.strokeStyle = "rgba(8, 10, 15, 0.88)";
+        ctx.strokeText(subText, px, labelY + fontSize * 0.92);
+        ctx.fillStyle = trait ? "#84cc16" : colorHex;
+        ctx.fillText(subText, px, labelY + fontSize * 0.92);
+      }
+      ctx.globalAlpha = 1;
+    }
 
     if (this.glScene) {
       this.glScene.render(
@@ -957,6 +1144,37 @@ export class SpiralRenderer {
     this.cam.x += (this.cam.tx - this.cam.x) * lerp;
     this.cam.y += (this.cam.ty - this.cam.y) * lerp;
     this.cam.zoom += (this.cam.tzoom - this.cam.zoom) * lerp;
+
+    if (this.onViewportChange) {
+      const dx = Math.abs(this.cam.x - this.lastStreamCam.x) * this.cam.zoom;
+      const dy = Math.abs(this.cam.y - this.lastStreamCam.y) * this.cam.zoom;
+      const zoomRatio =
+        this.lastStreamCam.zoom > 0
+          ? Math.abs(Math.log2(this.cam.zoom / this.lastStreamCam.zoom))
+          : 99;
+      if (dx > 36 || dy > 36 || zoomRatio > 0.14 || Number.isNaN(this.lastStreamCam.x)) {
+        this.lastStreamCam = {
+          x: this.cam.x,
+          y: this.cam.y,
+          zoom: this.cam.zoom,
+        };
+        this.cameraSettledNotified = false;
+        this.onViewportChange(this.cam, false);
+      } else {
+        const txDiff = Math.abs(this.cam.tx - this.cam.x) * this.cam.zoom;
+        const tyDiff = Math.abs(this.cam.ty - this.cam.y) * this.cam.zoom;
+        const tzDiff = Math.abs(this.cam.tzoom - this.cam.zoom) / Math.max(1e-6, this.cam.zoom);
+        if (!this.cameraSettledNotified && txDiff < 0.8 && tyDiff < 0.8 && tzDiff < 0.008 && !this.isDragging) {
+          this.cameraSettledNotified = true;
+          this.lastStreamCam = {
+            x: this.cam.x,
+            y: this.cam.y,
+            zoom: this.cam.zoom,
+          };
+          this.onViewportChange(this.cam, true);
+        }
+      }
+    }
 
     this.renderScene();
     this.zoomReadout.textContent = formatZoom(this.cam.zoom);

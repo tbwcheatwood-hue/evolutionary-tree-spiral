@@ -1,5 +1,6 @@
 import { lmHealthCheck, saveConfig, ttsTestVoice } from "../services/tauriApi";
 import type { AiProfile, AppConfig, LmConnectionState } from "../types";
+import type { PackManagerController } from "./packManager";
 import { showToast } from "./toast";
 
 function pickPreferredModel(models: string[], current: string): string {
@@ -80,6 +81,12 @@ export class SettingsModalController {
 
   private draftProfiles: AiProfile[] = [];
   private activeProfileIdx = 0;
+  private packManager: PackManagerController | null = null;
+  private tabBtns = Array.from(
+    document.querySelectorAll<HTMLButtonElement>(".settings-tab-btn")
+  );
+  private aiTabEl = document.getElementById("settingsAiTab")!;
+  private packsTabEl = document.getElementById("settingsPacksTab")!;
 
   constructor(
     initialConfig: AppConfig,
@@ -98,6 +105,21 @@ export class SettingsModalController {
     this.renderPill();
   }
 
+  public attachPackManager(pm: PackManagerController): void {
+    this.packManager = pm;
+  }
+
+  public setTab(tab: "ai" | "packs"): void {
+    for (const btn of this.tabBtns) {
+      btn.classList.toggle("active", btn.dataset.settingsTab === tab);
+    }
+    this.aiTabEl.classList.toggle("hidden", tab !== "ai");
+    this.packsTabEl.classList.toggle("hidden", tab !== "packs");
+    if (tab === "packs") {
+      void this.packManager?.refresh();
+    }
+  }
+
   public getState(): LmConnectionState {
     return this.state;
   }
@@ -106,7 +128,7 @@ export class SettingsModalController {
     return !this.modal.classList.contains("hidden");
   }
 
-  public open(): void {
+  public open(tab: "ai" | "packs" = "ai"): void {
     this.draftProfiles = this.state.config.profiles.map((p) => ({ ...p }));
     if (this.draftProfiles.length === 0) {
       this.draftProfiles.push({
@@ -130,6 +152,7 @@ export class SettingsModalController {
     this.renderProfileTabs();
     this.loadActiveProfileToForm();
     this.populateRoleSelectors();
+    this.setTab(tab);
     this.modal.classList.remove("hidden");
     void this.refreshActiveProfileModels();
   }
@@ -328,7 +351,13 @@ export class SettingsModalController {
   }
 
   private bindEvents(): void {
-    this.statusPill.addEventListener("click", () => this.open());
+    this.statusPill.addEventListener("click", () => this.open("ai"));
+    for (const btn of this.tabBtns) {
+      btn.addEventListener("click", () => {
+        const tab = (btn.dataset.settingsTab as "ai" | "packs") || "ai";
+        this.setTab(tab);
+      });
+    }
     this.closeBtn.addEventListener("click", () => this.close());
     this.cancelBtn.addEventListener("click", () => this.close());
 
@@ -433,6 +462,7 @@ export class SettingsModalController {
         voice: this.ttsVoiceInput.value.trim() || "father_fox",
         speed: Number(this.ttsSpeedSlider.value),
       },
+      active_pack_id: this.state.config.active_pack_id || "core",
     };
 
     try {

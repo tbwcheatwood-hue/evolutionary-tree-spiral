@@ -45,6 +45,8 @@ export interface CurvePoint {
 
 export interface TaxonNode {
   id: number;
+  taxonId?: number;
+  ottId?: number | null;
   name: string;
   pathKey: string;
   rankIndex: number;
@@ -60,7 +62,9 @@ export interface TaxonNode {
   isCustom: boolean;
   hasCustom: boolean;
   extinct: boolean;
-  // Current rendered geometry
+  isBud?: boolean;
+  hiddenSpeciesCount?: number;
+  // Current rendered geometry (Float64 CPU coordinates)
   x: number;
   y: number;
   radius: number;
@@ -119,6 +123,7 @@ export interface AppConfig {
   fast_profile_id: string;
   deep_profile_id: string;
   tts: TtsConfig;
+  active_pack_id?: string;
 }
 
 export interface HealthCheckResult {
@@ -312,4 +317,127 @@ export interface TourDefinition {
   title: string;
   subtitle: string;
   stops: TourStop[];
+}
+
+/* =====================================================================
+ * Phase 3: Massive-Scale Tree Packs, Nested Sets, FTS5 & LOD Types
+ * ===================================================================== */
+
+export interface PackInfo {
+  pack_id: string;
+  name: string;
+  version: string;
+  source: string;
+  total_nodes: number;
+  extant_species: number;
+  extinct_taxa: number;
+  common_names_mapped: number;
+  built_at: number;
+  disk_bytes: number;
+  file_path: string;
+  is_active: boolean;
+  is_core: boolean;
+}
+
+export interface PackBuildProgress {
+  stage: string;
+  percent: number;
+  nodes_processed: number;
+  message: string;
+  done: boolean;
+  error: string | null;
+}
+
+export interface TaxonRow {
+  id: number;
+  parent_id: number | null;
+  lft: number;
+  rgt: number;
+  depth: number;
+  leaf_count: number;
+  scientific_name: string;
+  common_name: string | null;
+  rank: string | null;
+  divergence_mya: number;
+  extinct: boolean;
+  iucn_status: string | null;
+  ott_id: number | null;
+  gbif_id: number | null;
+  summary: string | null;
+}
+
+export interface TaxonSearchHit {
+  id: number;
+  scientific_name: string;
+  common_name: string | null;
+  rank: string;
+  depth: number;
+  leaf_count: number;
+  divergence_mya: number;
+  extinct: boolean;
+  iucn_status: string | null;
+  ott_id: number | null;
+}
+
+export interface MrcaPackResult {
+  mrca: TaxonRow;
+  lineage_a: TaxonRow[];
+  lineage_b: TaxonRow[];
+  divergence_mya: number;
+}
+
+export interface LodQueryRequest {
+  layout: LayoutMode;
+  cam_x: number;
+  cam_y: number;
+  viewport_w: number;
+  viewport_h: number;
+  zoom: number;
+  show_extinct?: boolean;
+  focus_node_id?: number | null;
+  compare_ids?: number[];
+  tour_taxon_names?: string[];
+  node_budget?: number;
+}
+
+export interface LodNodeDto {
+  id: number;
+  parent_id: number | null;
+  scientific_name: string;
+  common_name: string | null;
+  rank: string;
+  depth: number;
+  leaf_count: number;
+  divergence_mya: number;
+  extinct: boolean;
+  iucn_status: string | null;
+  ott_id: number | null;
+  summary: string | null;
+  is_custom: boolean;
+  is_bud: boolean;
+  hidden_species_count: number;
+  x: number;
+  y: number;
+  radius: number;
+  angle: number;
+  arc_start: number | null;
+  arc_end: number | null;
+  arc_inner: number | null;
+  arc_outer: number | null;
+}
+
+export interface LodViewportBatch {
+  pack: PackInfo;
+  layout: string;
+  nodes: LodNodeDto[];
+  total_in_pack: number;
+  truncated_by_budget: boolean;
+}
+
+export interface LocateTaxonResult {
+  taxon: TaxonRow;
+  lineage: TaxonRow[];
+  x: number;
+  y: number;
+  radius: number;
 }

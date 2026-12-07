@@ -2,9 +2,13 @@ import { BIG_FIVE_EXTINCTIONS } from "../data/species";
 import { computeSandboxStats, positionSpeculativeBranches } from "../engine/sandbox";
 import { findMrca, getLineage, getLineagePayload } from "../engine/tree";
 import {
+  getTaxonLineage,
+  getTaxonMrca,
+  isTauriRuntime,
   lmChatStream,
   lmExpandClade,
   lmSimulateSandbox,
+  searchTaxaFts,
   subscribeLmStream,
 } from "../services/tauriApi";
 import { appState, setSpeculativeBranches } from "../state";
@@ -13,6 +17,7 @@ import type {
   LmConnectionState,
   SpeciesRecord,
   TaxonNode,
+  TaxonSearchHit,
 } from "../types";
 import { showToast } from "./toast";
 
@@ -322,9 +327,18 @@ export class AiPanel {
     }
 
     const node = this.currentNode;
-    const lineageStr = getLineage(node)
-      .map((n) => `${n.rank}: ${n.name}`)
-      .join(" → ");
+    let lineageList = getLineage(node).map((n) => `${n.rank}: ${n.name}`);
+    if (node.taxonId && node.taxonId > 0 && isTauriRuntime()) {
+      try {
+        const dbLin = await getTaxonLineage(node.taxonId);
+        if (dbLin.length > 0) {
+          lineageList = dbLin.map((r) => `${r.rank || "Clade"}: ${r.scientific_name}`);
+        }
+      } catch {
+        // Fallback to LOD tree lineage
+      }
+    }
+    const lineageStr = lineageList.join(" → ");
 
     const reqId = this.startStreamUi(`Deep Dive (${prof.name}): ${node.name}`);
 
@@ -362,8 +376,140 @@ export class AiPanel {
     }
   }
 
+  public async compareByIds(aId: number, bId: number): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      const res = await getTaxonMrca(aId, bId);
+      if (!res) return;
+      const aNode = res.lineage_a[res.lineage_a.length - 1];
+      const bNode = res.lineage_b[res.lineage_b.length - 1];
+      if (!aNode || !bNode) return;
+
+      const nodes = this.callbacks.getAllNodes();
+      const targetLod = nodes.find((n) => n.taxonId === bNode.id) ?? null;
+      const mrcaLod = nodes.find((n) => n.taxonId === res.mrca.id) ?? null;
+      this.callbacks.onHighlightComparison(targetLod, mrcaLod);
+      this.callbacks.onComparisonTargetChanged(targetLod, mrcaLod);
+
+      const mrcaIdxA = res.lineage_a.findIndex((r) => r.id === res.mrca.id);
+      const mrcaIdxB = res.lineage_b.findIndex((r) => r.id === res.mrca.id);
+      const pathA = (mrcaIdxA >= 0 ? res.lineage_a.slice(mrcaIdxA) : res.lineage_a)
+        .map((r) => r.scientific_name)
+        .join(" → ");
+      const pathB = (mrcaIdxB >= 0 ? res.lineage_b.slice(mrcaIdxB) : res.lineage_b)
+        .map((r) => r.scientific_name)
+        .join(" → ");
+      const divText = `~${res.divergence_mya.toLocaleString()} MYA`;
+
+      this.mrcaCard.classList.remove("hidden");
+      this.mrcaCard.innerHTML = `
+        <div class="mrca-row">
+          <span class="mrca-label">MRCA</span>
+          <button class="mrca-jump-btn" id="mrcaJumpBtn">${escapeHtml(
+            res.mrca.scientific_name
+          )} (${escapeHtml(res.mrca.rank || "Clade")})</button>
+        </div>
+        <div class="mrca-meta">Estimated split: ${escapeHtml(divText)}</div>
+        <div class="mrca-paths">
+          <div><strong>A:</strong> ${escapeHtml(pathA)}</div>
+          <div><strong>B:</strong> ${escapeHtml(pathB)}</div>
+        </div>
+      `;
+
+      const jumpBtn = document.getElementById("mrcaJumpBtn");
+      jumpBtn?.addEventListener("click", () => {
+        if (mrcaLod) {
+          this.callbacks.onNavigateToNode(mrcaLod);
+        }
+      });
+
+      const prof = resolveProfileForRole(this.callbacks.getState(), "deep");
+      if (!this.hasProfileModel("deep")) {
+        this.outputWrap.classList.remove("hidden");
+        this.outputLabel.textContent = `MRCA: ${aNode.scientific_name} vs ${bNode.scientific_name}`;
+        this.outputEl.innerHTML = `<p class="ai-muted">AI backend offline — Nested Set MRCA resolved in &lt;1 ms. Connect an AI endpoint to stream comparative analysis.</p>`;
+        return;
+      }
+
+      const reqId = this.startStreamUi(
+        `Compare: ${aNode.scientific_name} vs ${bNode.scientific_name}`
+      );
+      const linA = res.lineage_a
+        .map((n) => `${n.rank || "Clade"}:${n.scientific_name}`)
+        .join(" > ");
+      const linB = res.lineage_b
+        .map((n) => `${n.rank || "Clade"}:${n.scientific_name}`)
+        .join(" > ");
+
+      await lmChatStream({
+        baseUrl: prof.base_url,
+        apiKey: prof.api_key || undefined,
+        model: prof.model,
+        temperature: prof.temperature,
+        requestId: reqId,
+        messages: [
+          {
+            role: "system",
+            content:
+              "You are a comparative evolutionary biologist. Compare the two clades concisely: shared traits inherited from their MRCA, key anatomical/ecological divergences, and timing. Under 220 words.",
+          },
+          {
+            role: "user",
+            content: `Taxon A: ${aNode.scientific_name}\nLineage A: ${linA}\nTaxon B: ${bNode.scientific_name}\nLineage B: ${linB}\nMRCA: ${res.mrca.scientific_name} (${divText})`,
+          },
+        ],
+      });
+    } catch (err) {
+      showToast(`Compare error: ${String(err)}`, "error");
+    }
+  }
+
   private renderCompareSuggestions(query: string): void {
     const term = query.trim().toLowerCase();
+    if (isTauriRuntime() && term.length >= 2) {
+      void (async () => {
+        try {
+          const hits: TaxonSearchHit[] = await searchTaxaFts(term, 10);
+          this.compareSuggestions.innerHTML = "";
+          if (hits.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "compare-empty";
+            empty.textContent = "No matching clades";
+            this.compareSuggestions.appendChild(empty);
+            return;
+          }
+          for (const h of hits) {
+            if (this.currentNode?.taxonId === h.id) continue;
+            const btn = document.createElement("button");
+            btn.className = "compare-item";
+            const nameSpan = document.createElement("span");
+            nameSpan.textContent = h.common_name
+              ? `${h.scientific_name} (${h.common_name})`
+              : h.scientific_name;
+            const rankSpan = document.createElement("span");
+            rankSpan.className = "child-meta";
+            rankSpan.textContent = h.rank;
+            btn.appendChild(nameSpan);
+            btn.appendChild(rankSpan);
+            btn.onclick = () => {
+              const inLod = this.callbacks
+                .getAllNodes()
+                .find((n) => n.taxonId === h.id);
+              if (inLod) {
+                void this.selectCompareTarget(inLod);
+              } else if (this.currentNode?.taxonId) {
+                void this.compareByIds(this.currentNode.taxonId, h.id);
+              }
+            };
+            this.compareSuggestions.appendChild(btn);
+          }
+        } catch {
+          // fall through to local
+        }
+      })();
+      return;
+    }
+
     const allNodes = this.callbacks.getAllNodes();
     const candidates = allNodes
       .filter((n) => {

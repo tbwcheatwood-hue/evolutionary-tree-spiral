@@ -1,13 +1,22 @@
 [package]
 name = "evolutionary-tree-spiral"
 version = "1.0.0"
-description = "Evolutionary Tree Spiral Explorer with local LM Studio integration"
+description = "Evolutionary Tree Spiral Explorer with massive-scale fractal LOD and local AI integration"
 authors = ["JAWBS"]
 edition = "2021"
+default-run = "evolutionary-tree-spiral"
 
 [lib]
 name = "evolutionary_tree_spiral_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "evolutionary-tree-spiral"
+path = "src/main.rs"
+
+[[bin]]
+name = "build_tree_db"
+path = "src/bin/build_tree_db.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -20,3 +29,7 @@ tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 futures-util = "0.3"
 rusqlite = { version = "0.33", features = ["bundled"] }
+zstd = "0.13"
+flate2 = "1"
+tar = "0.4"
+rfd = "0.18"

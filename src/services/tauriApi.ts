@@ -10,8 +10,16 @@ import type {
   FossilResult,
   HealthCheckResult,
   LineageRank,
+  LocateTaxonResult,
+  LodQueryRequest,
+  LodViewportBatch,
+  MrcaPackResult,
+  PackBuildProgress,
+  PackInfo,
   SilhouetteResult,
   SpeciesRecord,
+  TaxonRow,
+  TaxonSearchHit,
   TtsSpeakResult,
   WorkspaceRecord,
 } from "../types";
@@ -354,4 +362,132 @@ export async function subscribeLmStream(
     (e) => handlers.onError(e.payload)
   );
   return [u1, u2, u3];
+}
+
+/* =====================================================================
+ * Phase 3: Massive-Scale Taxonomy Packs, FTS5 Search & LOD Streaming
+ * ===================================================================== */
+
+export async function getActivePackInfo(): Promise<PackInfo | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<PackInfo>("get_active_pack_info");
+}
+
+export async function listInstalledPacks(): Promise<PackInfo[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<PackInfo[]>("list_installed_packs");
+}
+
+export async function switchActivePack(packId: string): Promise<PackInfo> {
+  if (!isTauriRuntime()) {
+    throw new Error("Taxonomy packs require the Tauri desktop shell");
+  }
+  return invoke<PackInfo>("switch_active_pack", { packId });
+}
+
+export async function deletePack(packId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("delete_pack", { packId });
+}
+
+export async function cancelPackBuild(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("cancel_pack_build");
+}
+
+export async function pickPackFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("pick_pack_file");
+}
+
+export async function importPackFile(
+  filePath: string,
+  packName?: string
+): Promise<PackInfo> {
+  if (!isTauriRuntime()) {
+    throw new Error("Pack import requires the Tauri desktop shell");
+  }
+  return invoke<PackInfo>("import_pack_file", {
+    filePath,
+    packName: packName ?? null,
+  });
+}
+
+export async function buildFullLifePack(): Promise<PackInfo> {
+  if (!isTauriRuntime()) {
+    throw new Error("Building the 2.35M pack requires the Tauri desktop shell");
+  }
+  return invoke<PackInfo>("build_full_life_pack");
+}
+
+export async function mergePbdbFossilPack(): Promise<PackInfo> {
+  if (!isTauriRuntime()) {
+    throw new Error("PBDB fossil pack merge requires the Tauri desktop shell");
+  }
+  return invoke<PackInfo>("merge_pbdb_fossil_pack");
+}
+
+export async function subscribePackBuildProgress(
+  onProgress: (payload: PackBuildProgress) => void
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  return listen<PackBuildProgress>("pack-build-progress", (e) =>
+    onProgress(e.payload)
+  );
+}
+
+export async function queryLodViewport(
+  request: LodQueryRequest
+): Promise<LodViewportBatch> {
+  return invoke<LodViewportBatch>("query_lod_viewport", { request });
+}
+
+export async function locateTaxonWorldCoords(
+  taxonId: number,
+  layout: string
+): Promise<LocateTaxonResult | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<LocateTaxonResult | null>("locate_taxon_world_coords", {
+    taxonId,
+    layout,
+  });
+}
+
+export async function searchTaxaFts(
+  query: string,
+  limit = 18
+): Promise<TaxonSearchHit[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<TaxonSearchHit[]>("search_taxa_fts", { query, limit });
+}
+
+export async function getTaxonLineage(taxonId: number): Promise<TaxonRow[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<TaxonRow[]>("get_taxon_lineage", { taxonId });
+}
+
+export async function getTaxonMrca(
+  taxonAId: number,
+  taxonBId: number
+): Promise<MrcaPackResult | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<MrcaPackResult | null>("get_taxon_mrca", {
+    taxonAId,
+    taxonBId,
+  });
+}
+
+export async function getTaxonChildren(
+  taxonId: number,
+  limit = 50
+): Promise<TaxonRow[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<TaxonRow[]>("get_taxon_children", { taxonId, limit });
+}
+
+export async function getTaxonByName(
+  scientificName: string
+): Promise<TaxonRow | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<TaxonRow | null>("get_taxon_by_name", { scientificName });
 }
