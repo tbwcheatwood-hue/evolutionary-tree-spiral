@@ -8,6 +8,8 @@ import {
 import { getLineage } from "../engine/tree";
 import {
   compareMolecularMarkers,
+  getInaturalistMedia,
+  getTaxonBioacoustics,
   getTaxonChildren,
   getTaxonSilhouette,
   importFastaSequences,
@@ -16,11 +18,12 @@ import {
   saveFieldNote,
 } from "../services/tauriApi";
 import { appState, notifyState, updateSandbox } from "../state";
-import type { IucnCode, TaxonNode, TaxonRow } from "../types";
+import type { AppConfig, IucnCode, TaxonNode, TaxonRow } from "../types";
 import type { AiPanel } from "./aiPanel";
+import type { SpecimenViewerController } from "./specimenViewer";
 import { showToast } from "./toast";
 
-type DetailTab = "ai" | "molecular" | "notes";
+type DetailTab = "ai" | "molecular" | "specimen" | "notes";
 
 function escapeHtml(text: string): string {
   return text
@@ -55,7 +58,26 @@ export class DetailsPanelController {
   );
   private tabAi = document.getElementById("aiSection")!;
   private tabMol = document.getElementById("molecularSection")!;
+  private tabSpecimen = document.getElementById("specimenSection")!;
   private tabNotes = document.getElementById("notesSection")!;
+
+  // Living World Media UI
+  private fieldPhotoBox = document.getElementById("detailFieldPhotoBox")!;
+  private fieldPhotoImg = document.getElementById("detailFieldPhotoImg") as HTMLImageElement;
+  private fieldPhotoAttr = document.getElementById("detailFieldPhotoAttr")!;
+  private bioBox = document.getElementById("detailBioacousticsBox")!;
+  private bioPlayBtn = document.getElementById("detailBioPlayBtn") as HTMLButtonElement;
+  private bioWaveCanvas = document.getElementById("detailBioWaveCanvas") as HTMLCanvasElement;
+  private bioAttr = document.getElementById("detailBioAttr")!;
+  private bioAudio = new Audio();
+
+  // 3D Specimen UI
+  private specimenMetaEl = document.getElementById("specimenMeta")!;
+  private specimenImportBtn = document.getElementById("specimenImportBtn")!;
+  private specimenCompareBtn = document.getElementById("specimenCompareBtn")!;
+  private specimenWireframeChk = document.getElementById("specimenWireframeChk") as HTMLInputElement;
+  private specimenViewer?: SpecimenViewerController;
+  private getConfig?: () => AppConfig;
 
   // Molecular UI
   private molMarkerSelect = document.getElementById(
@@ -82,9 +104,21 @@ export class DetailsPanelController {
     private aiPanel: AiPanel,
     private onSelectNode: (node: TaxonNode) => void,
     private onMetadataUpdated: () => void,
-    private onJumpToTaxonId?: (taxonId: number) => void
+    private onJumpToTaxonId?: (taxonId: number) => void,
+    specimenViewer?: SpecimenViewerController,
+    getConfig?: () => AppConfig
   ) {
+    this.specimenViewer = specimenViewer;
+    this.getConfig = getConfig;
     this.bindEvents();
+  }
+
+  public setSpecimenViewer(
+    viewer: SpecimenViewerController,
+    getConfig: () => AppConfig
+  ): void {
+    this.specimenViewer = viewer;
+    this.getConfig = getConfig;
   }
 
   public setCompareContext(
@@ -194,10 +228,118 @@ export class DetailsPanelController {
 
     this.aiPanel.setNode(node);
     void this.loadSilhouetteAndIucn(node);
+    void this.loadLivingWorldMedia(node);
     void this.loadCurrentFieldNote(node);
     if (this.activeTab === "molecular") {
       void this.runMolecularDiff();
     }
+    if (this.activeTab === "specimen") {
+      void this.loadCurrentSpecimen(node);
+    }
+  }
+
+  private async loadLivingWorldMedia(node: TaxonNode): Promise<void> {
+    const targetName = node.name;
+    this.bioAudio.pause();
+    this.bioPlayBtn.textContent = "▶ Play Call";
+
+    // iNaturalist Photo + Observation Count
+    const cached = appState.fieldMediaMap.get(targetName.toLowerCase());
+    const renderPhoto = (
+      photoUrl: string | null,
+      attr: string | null,
+      obsCount: number | null
+    ) => {
+      if (this.currentNode?.name !== targetName) return;
+      if (photoUrl) {
+        this.fieldPhotoImg.src = photoUrl;
+        const obsTxt =
+          obsCount && obsCount > 0
+            ? ` · ${obsCount.toLocaleString()} observations`
+            : "";
+        this.fieldPhotoAttr.textContent = `${attr || "iNaturalist"}${obsTxt}`;
+        this.fieldPhotoBox.classList.remove("hidden");
+      } else {
+        this.fieldPhotoBox.classList.add("hidden");
+      }
+    };
+
+    if (cached) {
+      renderPhoto(
+        cached.photo_url,
+        cached.photo_attribution,
+        cached.observation_count
+      );
+    } else {
+      this.fieldPhotoBox.classList.add("hidden");
+      try {
+        const res = await getInaturalistMedia(targetName);
+        if (res) {
+          appState.fieldMediaMap.set(targetName.toLowerCase(), res);
+          renderPhoto(
+            res.photo_url,
+            res.photo_attribution,
+            res.observation_count
+          );
+        }
+      } catch {
+        this.fieldPhotoBox.classList.add("hidden");
+      }
+    }
+
+    // Xeno-canto v3 Bioacoustics
+    this.bioBox.classList.add("hidden");
+    try {
+      const apiKey = this.getConfig?.().xeno_canto_api_key?.trim() || "";
+      const bio = await getTaxonBioacoustics(targetName, apiKey || undefined);
+      if (this.currentNode?.name !== targetName) return;
+      if (bio.found && bio.audio_url) {
+        this.bioAudio.src = bio.audio_url;
+        this.bioAttr.textContent = `${bio.sound_type || "Call"} · ${bio.attribution || "Xeno-canto"}`;
+        this.bioPlayBtn.disabled = false;
+        this.bioPlayBtn.textContent = "▶ Play Call";
+        this.drawBioWaveform(0);
+        this.bioBox.classList.remove("hidden");
+      } else if (bio.requires_api_key && bio.note) {
+        this.bioAttr.textContent = bio.note;
+        this.bioPlayBtn.disabled = true;
+        this.bioBox.classList.remove("hidden");
+      }
+    } catch {
+      this.bioBox.classList.add("hidden");
+    }
+  }
+
+  private drawBioWaveform(progress = 0): void {
+    const w = this.bioWaveCanvas.width;
+    const h = this.bioWaveCanvas.height;
+    const ctx = this.bioWaveCanvas.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+    const bars = 36;
+    const bw = w / bars;
+    for (let i = 0; i < bars; i++) {
+      const seed = Math.abs(Math.sin((i + 1) * 1.9 + (this.currentNode?.name.length || 3)));
+      const bh = Math.max(4, seed * (h - 4));
+      const filled = i / bars <= progress;
+      ctx.fillStyle = filled ? "#38bdf8" : "rgba(148, 163, 184, 0.35)";
+      ctx.fillRect(i * bw + 1, (h - bh) * 0.5, Math.max(1.5, bw - 2), bh);
+    }
+  }
+
+  private async loadCurrentSpecimen(node: TaxonNode): Promise<void> {
+    if (!this.specimenViewer) return;
+    this.specimenMetaEl.textContent = `Checking cached/open-access 3D specimens for ${node.name}...`;
+    await this.specimenViewer.loadForTaxon(node.name, (res) => {
+      if (this.currentNode?.name !== node.name) return;
+      if (res.found) {
+        this.specimenMetaEl.textContent = `${res.title} (${res.format.toUpperCase()}) · ${res.attribution}`;
+      } else {
+        this.specimenMetaEl.textContent =
+          res.error ||
+          `No open-access 3D mesh found for ${node.name}. Drag-and-drop a .glb / .stl file below or click Import.`;
+      }
+    });
   }
 
   private async loadBudChildren(node: TaxonNode): Promise<void> {
@@ -394,9 +536,13 @@ export class DetailsPanelController {
     }
     this.tabAi.classList.toggle("hidden", tab !== "ai");
     this.tabMol.classList.toggle("hidden", tab !== "molecular");
+    this.tabSpecimen.classList.toggle("hidden", tab !== "specimen");
     this.tabNotes.classList.toggle("hidden", tab !== "notes");
     if (tab === "molecular") {
       void this.runMolecularDiff();
+    }
+    if (tab === "specimen" && this.currentNode) {
+      void this.loadCurrentSpecimen(this.currentNode);
     }
   }
 
@@ -467,6 +613,47 @@ export class DetailsPanelController {
           showToast(`FASTA import failed: ${String(err)}`, "error");
         }
       })();
+    });
+
+    this.bioPlayBtn.addEventListener("click", () => {
+      if (this.bioAudio.paused) {
+        void this.bioAudio.play().catch((err) => {
+          showToast(`Audio playback failed: ${String(err)}`, "error");
+        });
+        this.bioPlayBtn.textContent = "❚❚ Pause";
+      } else {
+        this.bioAudio.pause();
+        this.bioPlayBtn.textContent = "▶ Play Call";
+      }
+    });
+
+    this.bioAudio.addEventListener("timeupdate", () => {
+      const dur = this.bioAudio.duration || 1;
+      this.drawBioWaveform(this.bioAudio.currentTime / dur);
+    });
+    this.bioAudio.addEventListener("ended", () => {
+      this.bioPlayBtn.textContent = "▶ Play Call";
+      this.drawBioWaveform(0);
+    });
+
+    this.specimenImportBtn.addEventListener("click", () => {
+      if (!this.currentNode || !this.specimenViewer) return;
+      const node = this.currentNode;
+      void this.specimenViewer
+        .importLocalForTaxon(node.name, (res) => {
+          if (res.found) {
+            this.specimenMetaEl.textContent = `${res.title} (${res.format.toUpperCase()}) · ${res.attribution}`;
+          }
+        })
+        .catch((err) => showToast(`Specimen import failed: ${String(err)}`, "error"));
+    });
+
+    this.specimenCompareBtn.addEventListener("click", () => {
+      void this.specimenViewer?.openCompareModal(this.compareNode?.name);
+    });
+
+    this.specimenWireframeChk.addEventListener("change", () => {
+      this.specimenViewer?.setInlineWireframe(this.specimenWireframeChk.checked);
     });
 
     this.noteSaveBtn.addEventListener("click", () => {

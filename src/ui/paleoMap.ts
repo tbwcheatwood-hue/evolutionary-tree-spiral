@@ -1,5 +1,5 @@
 import { getPaleoSnapshot } from "../data/paleoContinents";
-import { getFossilOccurrences } from "../services/tauriApi";
+import { getFossilOccurrences, getInaturalistMedia } from "../services/tauriApi";
 import { appState } from "../state";
 import type { FossilOccurrence } from "../types";
 
@@ -16,6 +16,9 @@ export class PaleoMapDrawer {
   private activeTaxon = "LUCA";
   private lastLoadedTaxon = "";
   private plottedPts: { sx: number; sy: number; occ: FossilOccurrence }[] = [];
+  private inatTaxonId: number | null = null;
+  private inatObsCount: number | null = null;
+  private inatTileImages = new Map<string, HTMLImageElement>();
 
   constructor(private onClose: () => void) {
     const context = this.canvas.getContext("2d");
@@ -38,21 +41,59 @@ export class PaleoMapDrawer {
       return;
     }
     this.lastLoadedTaxon = taxonName;
-    this.countLabel.textContent = `Loading PBDB fossils for ${taxonName}...`;
+    this.inatTaxonId = null;
+    this.inatObsCount = null;
+    this.countLabel.textContent = `Loading PBDB fossils & sightings for ${taxonName}...`;
     try {
-      const res = await getFossilOccurrences(taxonName);
+      const [res, inat] = await Promise.all([
+        getFossilOccurrences(taxonName),
+        appState.fieldMediaMap.get(taxonName.toLowerCase())
+          ? Promise.resolve(appState.fieldMediaMap.get(taxonName.toLowerCase())!)
+          : getInaturalistMedia(taxonName).catch(() => null),
+      ]);
+      if (inat) {
+        appState.fieldMediaMap.set(taxonName.toLowerCase(), inat);
+        this.inatTaxonId = inat.inat_taxon_id;
+        this.inatObsCount = inat.observation_count;
+        if (this.inatTaxonId) {
+          this.prefetchInatHeatmapTiles(this.inatTaxonId);
+        }
+      }
       this.occurrences = res.occurrences;
       const modeTag = res.offline_fallback
         ? "local fallback"
         : res.cached
           ? "cached"
           : "PBDB live";
-      this.countLabel.textContent = `${this.occurrences.length} fossil occurrences (${modeTag})`;
+      const inatTag =
+        this.inatObsCount && this.inatObsCount > 0
+          ? ` · ${this.inatObsCount.toLocaleString()} iNat sightings`
+          : "";
+      this.countLabel.textContent = `${this.occurrences.length} fossils (${modeTag})${inatTag}`;
     } catch {
       this.occurrences = [];
       this.countLabel.textContent = "0 occurrences";
     }
     this.render();
+  }
+
+  private prefetchInatHeatmapTiles(taxonId: number): void {
+    for (let tx = 0; tx < 2; tx++) {
+      for (let ty = 0; ty < 2; ty++) {
+        const key = `${taxonId}:${tx}:${ty}`;
+        if (this.inatTileImages.has(key)) continue;
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        img.onload = () => {
+          this.inatTileImages.set(key, img);
+          if (appState.timeMya === 0) this.render();
+        };
+        img.onerror = () => {
+          // Offline or blocked; skip gracefully
+        };
+        img.src = `https://api.inaturalist.org/v1/colored_heatmap/1/${tx}/${ty}.png?taxon_id=${taxonId}`;
+      }
+    }
   }
 
   public render(): void {
@@ -108,6 +149,24 @@ export class PaleoMapDrawer {
       ctx.strokeStyle = "rgba(132, 204, 22, 0.48)";
       ctx.lineWidth = 1.2;
       ctx.stroke();
+    }
+
+    // Live iNaturalist Sightings heatmap tiles at Present (timeMya === 0)
+    if (appState.timeMya === 0 && this.inatTaxonId) {
+      ctx.save();
+      ctx.globalAlpha = 0.72;
+      // Draw zoom=1 2x2 heatmap tiles aligned over WebMercator lat span (+/-85 deg)
+      const tileW = w * 0.5;
+      const tileH = h * 0.5;
+      for (let tx = 0; tx < 2; tx++) {
+        for (let ty = 0; ty < 2; ty++) {
+          const img = this.inatTileImages.get(`${this.inatTaxonId}:${tx}:${ty}`);
+          if (img && img.complete && img.naturalWidth > 0) {
+            ctx.drawImage(img, tx * tileW, ty * tileH, tileW, tileH);
+          }
+        }
+      }
+      ctx.restore();
     }
 
     // Fossil occurrences (use paleoloc when scrubbing > 5 MYA, else modern coords)

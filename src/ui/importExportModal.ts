@@ -15,11 +15,13 @@ export class ImportExportModalController {
   private importJsonBtn = document.getElementById("ieImportJsonBtn")!;
   private exportSvgBtn = document.getElementById("ieExportSvgBtn")!;
   private exportPngBtn = document.getElementById("ieExportPngBtn")!;
+  private recordVideoBtn = document.getElementById("ieRecordVideoBtn")!;
 
   constructor(
     private getRoot: () => TaxonNode | null,
     private getCompositePng: () => Promise<Blob | null>,
-    private onImportSpecies: (records: SpeciesRecord[]) => Promise<void>
+    private onImportSpecies: (records: SpeciesRecord[]) => Promise<void>,
+    private onToggleVideoRecord?: () => void
   ) {
     this.bindEvents();
   }
@@ -86,6 +88,11 @@ export class ImportExportModalController {
         triggerDownload("evolutionary-tree-spiral.png", "image/png", blob);
         showToast("Exported evolutionary-tree-spiral.png", "success");
       })();
+    });
+
+    this.recordVideoBtn.addEventListener("click", () => {
+      this.close();
+      this.onToggleVideoRecord?.();
     });
   }
 }

@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::Serialize;
 use serde_json::json;
 use std::io::Write;
@@ -286,6 +287,56 @@ pub async fn tts_test_voice(
         "Evolutionary Tree Spiral narration online.",
     )
     .await
+}
+
+#[tauri::command]
+pub async fn tts_synthesize_wav_base64(
+    base_url: String,
+    voice: String,
+    speed: f32,
+    text: String,
+) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("TTS text cannot be empty".to_string());
+    }
+    let base = base_url.trim().trim_end_matches('/');
+    let endpoint = if base.ends_with("/v1") {
+        format!("{base}/audio/speech")
+    } else {
+        format!("{base}/v1/audio/speech")
+    };
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("TTS HTTP client error: {e}"))?;
+
+    let payload = json!({
+        "model": "tts-1",
+        "input": trimmed,
+        "voice": if voice.trim().is_empty() { "father_fox" } else { voice.trim() },
+        "response_format": "wav",
+        "speed": speed.clamp(0.5, 2.0)
+    });
+
+    let resp = client
+        .post(&endpoint)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("TTS request failed at {endpoint}: {e}"))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("TTS HTTP {st}: {body}"));
+    }
+    let raw_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading TTS audio bytes: {e}"))?;
+    let normalized = normalize_wav_48k_stereo(&raw_bytes, 40);
+    Ok(B64.encode(&normalized))
 }
 
 #[cfg(test)]

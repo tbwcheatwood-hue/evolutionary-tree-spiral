@@ -22,7 +22,9 @@ export class ToursController {
   constructor(
     private getAllNodes: () => TaxonNode[],
     private getConfig: () => AppConfig,
-    private onFlyTo: (node: TaxonNode, mya: number) => void
+    private onFlyTo: (node: TaxonNode, mya: number) => void,
+    private onTourStop?: (title: string, narration: string, isRecordingAudio: boolean) => void,
+    private onTourEnd?: () => void
   ) {
     this.bindEvents();
   }
@@ -43,6 +45,7 @@ export class ToursController {
   public closeTour(): void {
     this.activeTour = null;
     this.card.classList.add("hidden");
+    this.onTourEnd?.();
     void ttsStop();
   }
 
@@ -62,6 +65,12 @@ export class ToursController {
     if (targetNode) {
       this.onFlyTo(targetNode, stop.mya);
     }
+
+    this.onTourStop?.(
+      `${this.activeTour.title} · ${stop.title} (~${stop.mya} MYA)`,
+      stop.narration,
+      !this.muted
+    );
 
     const cfg = this.getConfig();
     if (cfg.tts.enabled && !this.muted) {

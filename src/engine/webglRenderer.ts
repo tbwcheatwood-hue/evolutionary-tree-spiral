@@ -225,6 +225,7 @@ export class WebGL2Scene {
         alpha: true,
         antialias: true,
         premultipliedAlpha: false,
+        preserveDrawingBuffer: true,
       });
       if (!gl) return null;
       return new WebGL2Scene(gl);

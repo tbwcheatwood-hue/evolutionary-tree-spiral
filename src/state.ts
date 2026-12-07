@@ -1,5 +1,6 @@
 import type {
   ConservationResult,
+  FieldMediaResult,
   LayoutMode,
   SandboxState,
   SilhouetteResult,
@@ -20,11 +21,13 @@ export interface AppState {
   showIucnOverlay: boolean;
   showTraits: boolean;
   showPaleoMap: boolean;
+  showReticulate: boolean;
   pinnedKeys: string[];
   activeWorkspaceId: string;
   activeWorkspaceName: string;
   conservationMap: Map<string, ConservationResult>;
   silhouetteMap: Map<string, SilhouetteResult>;
+  fieldMediaMap: Map<string, FieldMediaResult>;
   sandbox: SandboxState;
 }
 
@@ -45,11 +48,13 @@ export const appState: AppState = {
   showIucnOverlay: false,
   showTraits: true,
   showPaleoMap: false,
+  showReticulate: false,
   pinnedKeys: [],
   activeWorkspaceId: "default",
   activeWorkspaceName: "Default Research",
   conservationMap: new Map(),
   silhouetteMap: new Map(),
+  fieldMediaMap: new Map(),
   sandbox: {
     active: false,
     prunedPathKeys: new Set(),

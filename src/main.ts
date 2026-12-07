@@ -6,6 +6,8 @@ import {
   IUCN_LABELS,
   mergeSpecies,
 } from "./data/species";
+import { RETICULATE_STYLE } from "./data/reticulateEvents";
+import { Helix3DRenderer } from "./engine/helix3d";
 import { layoutRoot } from "./engine/layout";
 import { LodStreamController } from "./engine/lodStream";
 import { SpiralRenderer } from "./engine/renderer";
@@ -15,7 +17,9 @@ import {
   findNodeByName,
   findNodeByPathKey,
 } from "./engine/tree";
+import { VideoRecorderController } from "./engine/videoRecorder";
 import {
+  DEFAULT_CONFIG,
   getActivePackInfo,
   getTaxonByName,
   getTaxonChildren,
@@ -26,12 +30,14 @@ import {
   loadCustomSpecies,
   locateTaxonWorldCoords,
   saveCustomSpecies,
+  subscribeMcpEvents,
 } from "./services/tauriApi";
 import { appState, subscribeState, updateSandbox } from "./state";
 import type {
   IucnCode,
   LayoutMode,
   PackInfo,
+  ReticulateEvent,
   SpeciesRecord,
   TaxonNode,
   TaxonRow,
@@ -42,6 +48,7 @@ import {
   renderBreadcrumbs,
   renderBreadcrumbsFromRows,
 } from "./ui/breadcrumbs";
+import { ChallengeModeController } from "./ui/challengeMode";
 import { CommandPaletteController } from "./ui/commandPalette";
 import { DetailsPanelController } from "./ui/detailsPanel";
 import { ImportExportModalController } from "./ui/importExportModal";
@@ -50,6 +57,7 @@ import { PackManagerController } from "./ui/packManager";
 import { PaleoMapDrawer } from "./ui/paleoMap";
 import { SearchController } from "./ui/search";
 import { SettingsModalController } from "./ui/settingsModal";
+import { SpecimenViewerController } from "./ui/specimenViewer";
 import { TimeScrubberController } from "./ui/timeScrubber";
 import { showToast } from "./ui/toast";
 import { ToursController } from "./ui/tours";
@@ -97,9 +105,22 @@ async function bootstrap(): Promise<void> {
   const toggleSandboxBtn = document.getElementById("toggleSandboxBtn")!;
   const toggleExtinctBtn = document.getElementById("toggleExtinctBtn")!;
   const toggleTraitsBtn = document.getElementById("toggleTraitsBtn")!;
+  const toggleReticulateBtn = document.getElementById("toggleReticulateBtn")!;
   const openToursBtn = document.getElementById("openToursBtn")!;
+  const openChallengeBtn = document.getElementById("openChallengeBtn")!;
+  const recordVideoBtn = document.getElementById("recordVideoBtn")!;
   const openImportExportBtn = document.getElementById("openImportExportBtn")!;
   const openPaletteBtn = document.getElementById("openPaletteBtn")!;
+  const helix3dHost = document.getElementById("helix3dHost")!;
+
+  const reticulateCard = document.getElementById("reticulateCard")!;
+  const reticulateBadge = document.getElementById("reticulateBadge")!;
+  const reticulateTitle = document.getElementById("reticulateTitle")!;
+  const reticulateSummary = document.getElementById("reticulateSummary")!;
+  const reticulateEvidence = document.getElementById("reticulateEvidence")!;
+  const reticulateFlyDonorBtn = document.getElementById("reticulateFlyDonorBtn")!;
+  const reticulateFlyRecipBtn = document.getElementById("reticulateFlyRecipBtn")!;
+  const reticulateCloseBtn = document.getElementById("reticulateCloseBtn")!;
 
   const iucnLegendEl = document.getElementById("iucnLegend")!;
   const sandboxBanner = document.getElementById("sandboxBanner")!;
@@ -116,31 +137,7 @@ async function bootstrap(): Promise<void> {
   // Load persisted config, custom species, cached conservation, and active taxonomy pack info
   const [config, customSpecies, cachedConservation, initialPack] =
     await Promise.all([
-      loadConfig().catch(() => ({
-        lm_base_url: "http://localhost:1234/v1",
-        selected_model: "",
-        temperature: 0.35,
-        profiles: [
-          {
-            id: "local-lmstudio",
-            name: "LM Studio (Local)",
-            provider: "lm_studio" as const,
-            base_url: "http://localhost:1234/v1",
-            api_key: "",
-            model: "",
-            temperature: 0.35,
-          },
-        ],
-        fast_profile_id: "local-lmstudio",
-        deep_profile_id: "local-lmstudio",
-        tts: {
-          enabled: false,
-          base_url: "http://127.0.0.1:8768",
-          voice: "father_fox",
-          speed: 1.0,
-        },
-        active_pack_id: "core",
-      })),
+      loadConfig().catch(() => structuredClone(DEFAULT_CONFIG)),
       loadCustomSpecies().catch(() => [] as SpeciesRecord[]),
       listCachedConservation().catch(() => []),
       getActivePackInfo().catch(() => null),
@@ -222,18 +219,87 @@ async function bootstrap(): Promise<void> {
     root,
     allNodes,
     (node) => {
-      selectedNode = node;
-      appState.selectedPathKey = node.pathKey;
-      if (node.taxonId && node.taxonId > 0) {
-        focusNodeId = node.taxonId;
-      }
-      updateBreadcrumbsForNode(node);
-      detailsPanel.update(node);
-      if (appState.showPaleoMap) {
-        void paleoDrawer.loadForTaxon(node.name);
-      }
+      handleNodeSelection(node);
     }
   );
+
+  let activeReticulateEvent: ReticulateEvent | null = null;
+  const openReticulateCard = (ev: ReticulateEvent) => {
+    activeReticulateEvent = ev;
+    const st = RETICULATE_STYLE[ev.mechanism];
+    reticulateBadge.textContent = `${st.label} · ~${ev.mya} MYA`;
+    reticulateBadge.style.color = st.color;
+    reticulateBadge.style.borderColor = st.color;
+    reticulateTitle.textContent = `${ev.title} (${ev.donorName} → ${ev.recipientName})`;
+    reticulateSummary.textContent = ev.summary;
+    reticulateEvidence.textContent = `Evidence: ${ev.evidence}`;
+    reticulateCard.classList.remove("hidden");
+  };
+  reticulateCloseBtn.addEventListener("click", () => {
+    reticulateCard.classList.add("hidden");
+  });
+  reticulateFlyDonorBtn.addEventListener("click", () => {
+    if (activeReticulateEvent) {
+      void flyToTaxonByNameOrId(activeReticulateEvent.donorName);
+    }
+  });
+  reticulateFlyRecipBtn.addEventListener("click", () => {
+    if (activeReticulateEvent) {
+      void flyToTaxonByNameOrId(activeReticulateEvent.recipientName);
+    }
+  });
+
+  const handleNodeSelection = (node: TaxonNode) => {
+    selectedNode = node;
+    appState.selectedPathKey = node.pathKey;
+    if (node.taxonId && node.taxonId > 0) {
+      focusNodeId = node.taxonId;
+    }
+    updateBreadcrumbsForNode(node);
+    detailsPanel.update(node);
+    if (appState.showPaleoMap) {
+      void paleoDrawer.loadForTaxon(node.name);
+    }
+  };
+
+  const helix3d = new Helix3DRenderer(
+    helix3dHost,
+    (node) => {
+      handleNodeSelection(node);
+    },
+    (ev) => openReticulateCard(ev)
+  );
+  renderer.setReticulateHandler(openReticulateCard);
+
+  const fitOrFlyNode = (node: TaxonNode) => {
+    if (appState.layoutMode === "helix3d") {
+      helix3d.flyToNode(node);
+      handleNodeSelection(node);
+    } else {
+      renderer.fitToNode(node);
+    }
+  };
+
+  const flyToTaxonByNameOrId = async (
+    name: string,
+    taxonId?: number
+  ): Promise<void> => {
+    if (taxonId && taxonId > 0) {
+      await flyToTaxonById(taxonId);
+      return;
+    }
+    const local = findNodeByName(allNodes, name);
+    if (local) {
+      fitOrFlyNode(local);
+      return;
+    }
+    if (useLodStreaming) {
+      const row = await getTaxonByName(name).catch(() => null);
+      if (row) {
+        await flyToTaxonById(row.id);
+      }
+    }
+  };
 
   const flyToTaxonById = async (taxonId: number): Promise<void> => {
     const existing = allNodes.find((n) => n.taxonId === taxonId);
@@ -244,19 +310,29 @@ async function bootstrap(): Promise<void> {
 
     focusNodeId = taxonId;
     try {
+      const lodLayout =
+        appState.layoutMode === "helix3d" ? "spiral" : appState.layoutMode;
       const loc = await locateTaxonWorldCoords(
         taxonId,
-        appState.layoutMode,
+        lodLayout,
         appState.showExtinct
       );
       if (loc) {
-        renderer.flyToWorldCoords(
-          loc.x,
-          loc.y,
-          loc.radius,
-          existing ?? undefined
-        );
-        triggerLodQuery(true);
+        if (appState.layoutMode === "helix3d") {
+          if (existing) {
+            helix3d.flyToNode(existing);
+            handleNodeSelection(existing);
+          }
+          triggerLodQuery(true);
+        } else {
+          renderer.flyToWorldCoords(
+            loc.x,
+            loc.y,
+            loc.radius,
+            existing ?? undefined
+          );
+          triggerLodQuery(true);
+        }
         if (!existing && loc.taxon) {
           // Details & breadcrumbs refresh when the immediate LOD batch returns
           renderBreadcrumbsFromRows(breadcrumbsEl, loc.lineage, (tid) => {
@@ -269,16 +345,18 @@ async function bootstrap(): Promise<void> {
       // fallback below
     }
     if (existing) {
-      renderer.fitToNode(existing);
+      fitOrFlyNode(existing);
     }
   };
 
   const triggerLodQuery = (immediate = false) => {
     if (!lodStreamer) return;
     const cam = renderer.getCamera();
+    const lodLayout =
+      appState.layoutMode === "helix3d" ? "spiral" : appState.layoutMode;
     lodStreamer.scheduleViewportQuery(
       {
-        layout: appState.layoutMode,
+        layout: lodLayout,
         camX: cam.x,
         camY: cam.y,
         viewportW: window.innerWidth,
@@ -311,9 +389,15 @@ async function bootstrap(): Promise<void> {
             appState.selectedPathKey = focused.pathKey;
             updateBreadcrumbsForNode(focused);
             detailsPanel.update(focused);
+            if (appState.layoutMode === "helix3d") {
+              helix3d.flyToNode(focused);
+            }
           }
         }
-        renderLegend(legendEl, lodNodes, (n) => renderer.fitToNode(n));
+        if (appState.layoutMode === "helix3d") {
+          helix3d.rebuildSceneGeometry();
+        }
+        renderLegend(legendEl, lodNodes, (n) => fitOrFlyNode(n));
         updateHudPackBadge(lodNodes.length);
       },
       onEvict: (evicted) => {
@@ -454,14 +538,69 @@ async function bootstrap(): Promise<void> {
     },
   });
 
+  const specimenViewer = new SpecimenViewerController({
+    inlineContainer: document.getElementById("specimenInlineViewport")!,
+    modalEl: document.getElementById("specimenCompareModal")!,
+    primaryHost: document.getElementById("specimenPrimaryHost")!,
+    compareHost: document.getElementById("specimenCompareHost")!,
+    modalStatusEl: document.getElementById("specimenCompareStatus")!,
+    caliperReadoutEl: document.getElementById("specimenCaliperReadout")!,
+    syncToggleEl: document.getElementById("specimenSyncOrbitChk") as HTMLInputElement,
+    caliperToggleEl: document.getElementById("specimenCaliperChk") as HTMLInputElement,
+    closeBtnEl: document.getElementById("specimenCompareCloseBtn")!,
+    loadPrimaryBtnEl: document.getElementById("specimenLoadPrimaryBtn")!,
+    loadCompareBtnEl: document.getElementById("specimenLoadCompareBtn")!,
+  });
+
   detailsPanel = new DetailsPanelController(
     aiPanel,
-    (node) => renderer.fitToNode(node),
+    (node) => fitOrFlyNode(node),
     () => {},
     (taxonId) => {
       void flyToTaxonById(taxonId);
-    }
+    },
+    specimenViewer,
+    () => settingsModal.getConfig()
   );
+
+  const challengeModal = new ChallengeModeController({
+    modalEl: document.getElementById("challengeModal")!,
+    closeBtn: document.getElementById("challengeCloseBtn")!,
+    tabMrcaBtn: document.getElementById("challengeTabMrca")!,
+    tabDegreesBtn: document.getElementById("challengeTabDegrees")!,
+    bodyEl: document.getElementById("challengeBody")!,
+    leaderboardEl: document.getElementById("challengeLeaderboard")!,
+    onFlyToTaxon: (name, tid) => {
+      challengeModal.close();
+      void flyToTaxonByNameOrId(name, tid);
+    },
+  });
+
+  const videoRecorder = new VideoRecorderController({
+    getSourceCanvases: () =>
+      helix3d.isVisible()
+        ? helix3d.getCaptureCanvases()
+        : [renderer.getGlCanvas(), renderer.getOverlayCanvas()],
+    getConfig: () => settingsModal.getConfig(),
+    onStateChange: (recording, elapsed) => {
+      recordVideoBtn.classList.toggle("rec-active", recording);
+      if (recording) {
+        const mins = String(Math.floor(elapsed / 60)).padStart(2, "0");
+        const secs = String(elapsed % 60).padStart(2, "0");
+        recordVideoBtn.textContent = `■ ${mins}:${secs}`;
+      } else {
+        recordVideoBtn.textContent = "● Rec";
+      }
+    },
+  });
+
+  const toggleVideoRecording = async () => {
+    if (videoRecorder.isRecording()) {
+      await videoRecorder.stopAndSave(true);
+    } else {
+      await videoRecorder.start();
+    }
+  };
 
   paleoDrawer = new PaleoMapDrawer(() => {
     appState.showPaleoMap = false;
@@ -472,6 +611,9 @@ async function bootstrap(): Promise<void> {
   timeScrubber = new TimeScrubberController(() => {
     if (appState.showPaleoMap) {
       paleoDrawer.render();
+    }
+    if (appState.layoutMode === "helix3d") {
+      helix3d.rebuildSceneGeometry();
     }
   });
 
@@ -486,12 +628,23 @@ async function bootstrap(): Promise<void> {
           if (row) {
             void flyToTaxonById(row.id);
           } else {
-            renderer.fitToNode(node);
+            fitOrFlyNode(node);
           }
         });
       } else {
-        renderer.fitToNode(node);
+        fitOrFlyNode(node);
       }
+    },
+    (title, narration, audioEnabled) => {
+      if (videoRecorder.isRecording()) {
+        videoRecorder.setCaption(title, narration);
+        if (audioEnabled) {
+          void videoRecorder.pushTtsNarration(`${title}. ${narration}`);
+        }
+      }
+    },
+    () => {
+      videoRecorder.clearCaption();
     }
   );
 
@@ -501,9 +654,20 @@ async function bootstrap(): Promise<void> {
     for (const b of layoutBtns) {
       b.classList.toggle("active", b.dataset.layout === mode);
     }
-    renderer.morphToLayout(mode);
-    if (useLodStreaming) {
-      triggerLodQuery(true);
+
+    const is3d = mode === "helix3d";
+    renderer.setPaused(is3d);
+    glCanvas.classList.toggle("hidden", is3d);
+    overlayCanvas.classList.toggle("hidden", is3d);
+    helix3d.setVisible(is3d);
+    if (is3d) {
+      helix3d.setSelectedNode(selectedNode);
+      helix3d.rebuildSceneGeometry();
+    } else {
+      renderer.morphToLayout(mode);
+      if (useLodStreaming) {
+        triggerLodQuery(true);
+      }
     }
   };
 
@@ -541,7 +705,7 @@ async function bootstrap(): Promise<void> {
   };
 
   const toggleOverlay = (
-    key: "iucn" | "paleo" | "sandbox" | "extinct" | "traits"
+    key: "iucn" | "paleo" | "sandbox" | "extinct" | "traits" | "reticulate"
   ) => {
     if (key === "iucn") {
       appState.showIucnOverlay = !appState.showIucnOverlay;
@@ -567,6 +731,15 @@ async function bootstrap(): Promise<void> {
     } else if (key === "traits") {
       appState.showTraits = !appState.showTraits;
       toggleTraitsBtn.classList.toggle("active", appState.showTraits);
+    } else if (key === "reticulate") {
+      appState.showReticulate = !appState.showReticulate;
+      toggleReticulateBtn.classList.toggle("active", appState.showReticulate);
+      if (!appState.showReticulate) {
+        reticulateCard.classList.add("hidden");
+      }
+    }
+    if (appState.layoutMode === "helix3d") {
+      helix3d.rebuildSceneGeometry();
     }
   };
 
@@ -643,17 +816,20 @@ async function bootstrap(): Promise<void> {
       const merged = [...currentCustomSpecies, ...fresh];
       await saveCustomSpecies(merged);
       applyCustomTreeUpdate(merged);
+    },
+    () => {
+      void toggleVideoRecording();
     }
   );
 
   const commandPalette = new CommandPaletteController({
     getAllNodes: () => allNodes,
-    onJumpToNode: (n) => renderer.fitToNode(n),
+    onJumpToNode: (n) => fitOrFlyNode(n),
     onJumpToTaxonHit: (hit) => {
       void flyToTaxonById(hit.id);
     },
     onCompareNodes: (a, b) => {
-      renderer.fitToNode(a);
+      fitOrFlyNode(a);
       void aiPanel.compareWith(b);
     },
     onCompareHits: (a, b) => {
@@ -669,20 +845,26 @@ async function bootstrap(): Promise<void> {
     onCreateWorkspace: (name) => {
       void workspacesCtrl.createWorkspaceByName(name);
     },
+    onOpenChallenge: (mode) => {
+      void challengeModal.open(mode ?? "mrca");
+    },
+    onToggleVideoRecord: () => {
+      void toggleVideoRecording();
+    },
   });
 
   searchCtrl = new SearchController(
     searchInput,
     searchResults,
     allNodes,
-    (node) => renderer.fitToNode(node),
+    (node) => fitOrFlyNode(node),
     (hit) => {
       void flyToTaxonById(hit.id);
     }
   );
 
-  renderLegend(legendEl, allNodes, (node) => renderer.fitToNode(node));
-  renderBreadcrumbs(breadcrumbsEl, root, (node) => renderer.fitToNode(node));
+  renderLegend(legendEl, allNodes, (node) => fitOrFlyNode(node));
+  renderBreadcrumbs(breadcrumbsEl, root, (node) => fitOrFlyNode(node));
   detailsPanel.update(root);
 
   for (const btn of layoutBtns) {
@@ -697,6 +879,13 @@ async function bootstrap(): Promise<void> {
   toggleSandboxBtn.addEventListener("click", () => toggleOverlay("sandbox"));
   toggleExtinctBtn.addEventListener("click", () => toggleOverlay("extinct"));
   toggleTraitsBtn.addEventListener("click", () => toggleOverlay("traits"));
+  toggleReticulateBtn.addEventListener("click", () => toggleOverlay("reticulate"));
+  openChallengeBtn.addEventListener("click", () => {
+    void challengeModal.open("mrca");
+  });
+  recordVideoBtn.addEventListener("click", () => {
+    void toggleVideoRecording();
+  });
   openImportExportBtn.addEventListener("click", () => importExportModal.open());
   openPaletteBtn.addEventListener("click", () => commandPalette.open());
   openToursBtn.addEventListener("click", () => {
@@ -719,19 +908,29 @@ async function bootstrap(): Promise<void> {
 
   subscribeState(() => {
     syncSandboxUi();
+    if (appState.layoutMode === "helix3d") {
+      helix3d.rebuildSceneGeometry();
+    }
   });
 
   document
     .getElementById("zoomInBtn")!
-    .addEventListener("click", () => renderer.zoomBy(1.4));
+    .addEventListener("click", () => {
+      if (appState.layoutMode === "helix3d") helix3d.zoomBy(1.35);
+      else renderer.zoomBy(1.4);
+    });
   document
     .getElementById("zoomOutBtn")!
-    .addEventListener("click", () => renderer.zoomBy(1 / 1.4));
+    .addEventListener("click", () => {
+      if (appState.layoutMode === "helix3d") helix3d.zoomBy(1 / 1.35);
+      else renderer.zoomBy(1 / 1.4);
+    });
   document
     .getElementById("resetBtn")!
     .addEventListener("click", () => {
       focusNodeId = null;
-      renderer.resetToRoot();
+      if (appState.layoutMode === "helix3d") helix3d.resetCamera();
+      else renderer.resetToRoot();
     });
 
   window.addEventListener("keydown", (e) => {
@@ -785,6 +984,35 @@ async function bootstrap(): Promise<void> {
   await Promise.allSettled([
     settingsModal.checkConnection(),
     workspacesCtrl.init(),
+    subscribeMcpEvents({
+      onFlyTo: (payload) => {
+        if (payload.layout) {
+          const m = payload.layout.toLowerCase();
+          if (
+            m === "spiral" ||
+            m === "cladogram" ||
+            m === "chronogram" ||
+            m === "sunburst" ||
+            m === "helix3d"
+          ) {
+            switchLayout(m);
+          }
+        }
+        void flyToTaxonByNameOrId(payload.taxon, payload.taxon_id ?? undefined);
+      },
+      onCompare: (payload) => {
+        if (payload.taxon_a_id && payload.taxon_b_id) {
+          compareTaxonIds = [payload.taxon_a_id, payload.taxon_b_id];
+          void flyToTaxonById(payload.taxon_a_id);
+          void aiPanel.compareByIds(payload.taxon_a_id, payload.taxon_b_id);
+        } else {
+          void flyToTaxonByNameOrId(payload.taxon_a);
+        }
+      },
+      onSetTime: (payload) => {
+        timeScrubber.setMya(payload.mya);
+      },
+    }),
   ]);
 }
 

@@ -1,8 +1,10 @@
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,6 +13,7 @@ use tauri::{AppHandle, Manager, State};
 pub const DEFAULT_LM_BASE_URL: &str = "http://localhost:1234/v1";
 pub const DEFAULT_TTS_BASE_URL: &str = "http://127.0.0.1:8768";
 pub const DEFAULT_TEMPERATURE: f32 = 0.4;
+pub const DEFAULT_MCP_PORT: u16 = 8770;
 pub const CORE_PACK_ID: &str = "core";
 
 pub fn now_ms() -> i64 {
@@ -77,6 +80,9 @@ pub struct AppConfig {
     pub deep_profile_id: String,
     pub tts: TtsConfig,
     pub active_pack_id: String,
+    pub xeno_canto_api_key: String,
+    pub mcp_enabled: bool,
+    pub mcp_port: u16,
 }
 
 impl Default for AppConfig {
@@ -91,6 +97,9 @@ impl Default for AppConfig {
             profiles: vec![primary],
             tts: TtsConfig::default(),
             active_pack_id: CORE_PACK_ID.to_string(),
+            xeno_canto_api_key: String::new(),
+            mcp_enabled: false,
+            mcp_port: DEFAULT_MCP_PORT,
         }
     }
 }
@@ -157,6 +166,11 @@ impl AppConfig {
             self.active_pack_id = CORE_PACK_ID.to_string();
         } else {
             self.active_pack_id = sanitize_pack_id(&self.active_pack_id);
+        }
+
+        self.xeno_canto_api_key = self.xeno_canto_api_key.trim().to_string();
+        if self.mcp_port < 1024 {
+            self.mcp_port = DEFAULT_MCP_PORT;
         }
 
         self
@@ -575,6 +589,35 @@ CREATE TABLE IF NOT EXISTS custom_taxa_overlays (
     summary TEXT,
     record_json TEXT NOT NULL,
     created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS specimen_cache (
+    taxon_name TEXT PRIMARY KEY,
+    file_path TEXT NOT NULL,
+    format TEXT NOT NULL,
+    title TEXT,
+    attribution TEXT,
+    source_url TEXT,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS field_media_cache (
+    taxon_name TEXT PRIMARY KEY,
+    photo_url TEXT,
+    photo_attribution TEXT,
+    inat_taxon_id INTEGER,
+    observation_count INTEGER,
+    common_name TEXT,
+    audio_url TEXT,
+    audio_attribution TEXT,
+    audio_type TEXT,
+    fetched_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS challenge_scores (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    score INTEGER NOT NULL,
+    streak INTEGER NOT NULL,
+    details_json TEXT,
+    played_at INTEGER NOT NULL
 );
 "#;
 
@@ -1736,6 +1779,462 @@ pub fn cache_get_sequence(
     Ok(row)
 }
 
+/* =====================================================================
+ * Phase 4: Specimens, Field Media (iNat + Xeno-canto), Video & Challenge
+ * ===================================================================== */
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpecimenCached {
+    pub taxon_name: String,
+    pub file_path: String,
+    pub format: String,
+    pub title: String,
+    pub attribution: String,
+    pub source_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpecimenResult {
+    pub found: bool,
+    pub taxon_name: String,
+    pub format: String,
+    pub title: String,
+    pub attribution: String,
+    pub source_url: String,
+    pub file_path: String,
+    pub data_base64: Option<String>,
+    pub cached: bool,
+    pub error: Option<String>,
+}
+
+pub fn specimens_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app data dir: {e}"))?
+        .join("specimens");
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create specimens dir '{}': {e}", dir.display()))?;
+    Ok(dir)
+}
+
+pub fn cache_get_specimen(path: &Path, taxon_name: &str) -> Result<Option<SpecimenCached>, String> {
+    let conn = open_db(path)?;
+    let row: Option<(String, String, Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT file_path, format, title, attribution, source_url FROM specimen_cache WHERE taxon_name = ?1 COLLATE NOCASE",
+            params![taxon_name.trim()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|e| format!("specimen_cache read error: {e}"))?;
+    Ok(row.map(|(file_path, format, title, attribution, source_url)| SpecimenCached {
+        taxon_name: taxon_name.trim().to_string(),
+        file_path,
+        format,
+        title: title.unwrap_or_else(|| format!("{taxon_name} 3D Specimen")),
+        attribution: attribution.unwrap_or_else(|| "User Import".to_string()),
+        source_url: source_url.unwrap_or_default(),
+    }))
+}
+
+pub fn cache_put_specimen(
+    path: &Path,
+    taxon_name: &str,
+    file_path: &str,
+    format: &str,
+    title: &str,
+    attribution: &str,
+    source_url: &str,
+) -> Result<(), String> {
+    let conn = open_db(path)?;
+    conn.execute(
+        "INSERT INTO specimen_cache (taxon_name, file_path, format, title, attribution, source_url, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(taxon_name) DO UPDATE SET file_path=?2, format=?3, title=?4, attribution=?5, source_url=?6, updated_at=?7",
+        params![taxon_name.trim(), file_path, format, title, attribution, source_url, now_ms()],
+    )
+    .map_err(|e| format!("specimen_cache write error: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn pick_specimen_file() -> Result<Option<String>, String> {
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("3D Specimens (.glb, .gltf, .stl)", &["glb", "gltf", "stl"])
+            .pick_file()
+    })
+    .await
+    .map_err(|e| format!("Specimen dialog error: {e}"))?;
+    Ok(picked.map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub fn import_local_specimen(
+    app: AppHandle,
+    taxon_name: String,
+    source_path: String,
+) -> Result<SpecimenResult, String> {
+    let src = PathBuf::from(source_path.trim());
+    if !src.exists() {
+        return Err(format!("Specimen file not found: {}", src.display()));
+    }
+    let ext = src
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("glb")
+        .to_lowercase();
+    if !matches!(ext.as_str(), "glb" | "gltf" | "stl") {
+        return Err(format!("Unsupported 3D format '.{ext}' (expected .glb, .gltf, or .stl)"));
+    }
+
+    let safe_name = sanitize_pack_id(&taxon_name);
+    let dest = specimens_dir(&app)?.join(format!("{safe_name}_{}.{ext}", now_ms()));
+    fs::copy(&src, &dest)
+        .map_err(|e| format!("Failed to copy specimen into cache: {e}"))?;
+
+    let bytes = fs::read(&dest)
+        .map_err(|e| format!("Failed reading copied specimen: {e}"))?;
+    let title = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&taxon_name)
+        .to_string();
+    let udb = db_path(&app)?;
+    cache_put_specimen(
+        &udb,
+        &taxon_name,
+        &dest.to_string_lossy(),
+        &ext,
+        &title,
+        "Local 3D Scan Import",
+        "",
+    )?;
+
+    Ok(SpecimenResult {
+        found: true,
+        taxon_name,
+        format: ext,
+        title,
+        attribution: "Local 3D Scan Import".to_string(),
+        source_url: String::new(),
+        file_path: dest.to_string_lossy().to_string(),
+        data_base64: Some(B64.encode(&bytes)),
+        cached: true,
+        error: None,
+    })
+}
+
+#[tauri::command]
+pub fn save_dropped_specimen_bytes(
+    app: AppHandle,
+    taxon_name: String,
+    filename: String,
+    data_base64: String,
+) -> Result<SpecimenResult, String> {
+    let ext = Path::new(&filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("glb")
+        .to_lowercase();
+    if !matches!(ext.as_str(), "glb" | "gltf" | "stl") {
+        return Err(format!("Unsupported 3D format '.{ext}'"));
+    }
+    let bytes = B64
+        .decode(data_base64.trim())
+        .map_err(|e| format!("Invalid base64 specimen bytes: {e}"))?;
+    let safe_name = sanitize_pack_id(&taxon_name);
+    let dest = specimens_dir(&app)?.join(format!("{safe_name}_{}.{ext}", now_ms()));
+    fs::write(&dest, &bytes)
+        .map_err(|e| format!("Failed writing dropped specimen: {e}"))?;
+    let title = Path::new(&filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&taxon_name)
+        .to_string();
+    let udb = db_path(&app)?;
+    cache_put_specimen(
+        &udb,
+        &taxon_name,
+        &dest.to_string_lossy(),
+        &ext,
+        &title,
+        "Local Drag-and-Drop 3D Scan",
+        "",
+    )?;
+    Ok(SpecimenResult {
+        found: true,
+        taxon_name,
+        format: ext,
+        title,
+        attribution: "Local Drag-and-Drop 3D Scan".to_string(),
+        source_url: String::new(),
+        file_path: dest.to_string_lossy().to_string(),
+        data_base64: Some(data_base64),
+        cached: true,
+        error: None,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FieldMediaCached {
+    pub taxon_name: String,
+    pub photo_url: Option<String>,
+    pub photo_attribution: Option<String>,
+    pub inat_taxon_id: Option<i64>,
+    pub observation_count: Option<i64>,
+    pub common_name: Option<String>,
+    pub audio_url: Option<String>,
+    pub audio_attribution: Option<String>,
+    pub audio_type: Option<String>,
+}
+
+pub fn cache_get_field_media(
+    path: &Path,
+    taxon_name: &str,
+) -> Result<Option<FieldMediaCached>, String> {
+    let conn = open_db(path)?;
+    let row = conn
+        .query_row(
+            "SELECT taxon_name, photo_url, photo_attribution, inat_taxon_id, observation_count, common_name, audio_url, audio_attribution, audio_type
+             FROM field_media_cache WHERE taxon_name = ?1 COLLATE NOCASE",
+            params![taxon_name.trim()],
+            |r| {
+                Ok(FieldMediaCached {
+                    taxon_name: r.get(0)?,
+                    photo_url: r.get(1)?,
+                    photo_attribution: r.get(2)?,
+                    inat_taxon_id: r.get(3)?,
+                    observation_count: r.get(4)?,
+                    common_name: r.get(5)?,
+                    audio_url: r.get(6)?,
+                    audio_attribution: r.get(7)?,
+                    audio_type: r.get(8)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| format!("field_media_cache read error: {e}"))?;
+    Ok(row)
+}
+
+pub fn cache_put_field_media(path: &Path, entry: &FieldMediaCached) -> Result<(), String> {
+    let conn = open_db(path)?;
+    conn.execute(
+        "INSERT INTO field_media_cache (taxon_name, photo_url, photo_attribution, inat_taxon_id, observation_count, common_name, audio_url, audio_attribution, audio_type, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(taxon_name) DO UPDATE SET
+           photo_url=COALESCE(?2, field_media_cache.photo_url),
+           photo_attribution=COALESCE(?3, field_media_cache.photo_attribution),
+           inat_taxon_id=COALESCE(?4, field_media_cache.inat_taxon_id),
+           observation_count=COALESCE(?5, field_media_cache.observation_count),
+           common_name=COALESCE(?6, field_media_cache.common_name),
+           audio_url=COALESCE(?7, field_media_cache.audio_url),
+           audio_attribution=COALESCE(?8, field_media_cache.audio_attribution),
+           audio_type=COALESCE(?9, field_media_cache.audio_type),
+           fetched_at=?10",
+        params![
+            entry.taxon_name.trim(),
+            entry.photo_url,
+            entry.photo_attribution,
+            entry.inat_taxon_id,
+            entry.observation_count,
+            entry.common_name,
+            entry.audio_url,
+            entry.audio_attribution,
+            entry.audio_type,
+            now_ms()
+        ],
+    )
+    .map_err(|e| format!("field_media_cache write error: {e}"))?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChallengeScore {
+    pub id: i64,
+    pub mode: String,
+    pub score: i64,
+    pub streak: i64,
+    pub details_json: String,
+    pub played_at: i64,
+}
+
+#[tauri::command]
+pub fn save_challenge_score(
+    app: AppHandle,
+    mode: String,
+    score: i64,
+    streak: i64,
+    details_json: String,
+) -> Result<ChallengeScore, String> {
+    let path = db_path(&app)?;
+    let conn = open_db(&path)?;
+    let played_at = now_ms();
+    conn.execute(
+        "INSERT INTO challenge_scores (mode, score, streak, details_json, played_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![mode.trim(), score, streak, details_json, played_at],
+    )
+    .map_err(|e| format!("Failed to save challenge score: {e}"))?;
+    let id = conn.last_insert_rowid();
+    Ok(ChallengeScore {
+        id,
+        mode,
+        score,
+        streak,
+        details_json,
+        played_at,
+    })
+}
+
+#[tauri::command]
+pub fn list_challenge_scores(app: AppHandle, limit: Option<usize>) -> Result<Vec<ChallengeScore>, String> {
+    let path = db_path(&app)?;
+    let conn = open_db(&path)?;
+    let lim = limit.unwrap_or(20).clamp(1, 100) as i64;
+    let mut stmt = conn
+        .prepare("SELECT id, mode, score, streak, COALESCE(details_json, '{}'), played_at FROM challenge_scores ORDER BY score DESC, played_at DESC LIMIT ?1")
+        .map_err(|e| format!("Failed to prepare challenge_scores query: {e}"))?;
+    let rows = stmt
+        .query_map(params![lim], |r| {
+            Ok(ChallengeScore {
+                id: r.get(0)?,
+                mode: r.get(1)?,
+                score: r.get(2)?,
+                streak: r.get(3)?,
+                details_json: r.get(4)?,
+                played_at: r.get(5)?,
+            })
+        })
+        .map_err(|e| format!("Failed to query challenge_scores: {e}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("{e}"))?);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn get_random_challenge_taxa(
+    app: AppHandle,
+    pack_state: State<'_, TaxonomyPackState>,
+    count: Option<usize>,
+) -> Result<Vec<TaxonRow>, String> {
+    let want = count.unwrap_or(10).clamp(2, 50) as i64;
+    pack_state.with_active_conn(&app, |conn, _pack| {
+        let sql_common = format!(
+            "SELECT {SELECT_TAXA_COLS} FROM taxa
+             WHERE common_name IS NOT NULL AND TRIM(common_name) <> '' AND depth >= 3 AND leaf_count <= 50
+             ORDER BY RANDOM() LIMIT ?1"
+        );
+        let mut stmt = conn
+            .prepare(&sql_common)
+            .map_err(|e| format!("Challenge taxa prepare failed: {e}"))?;
+        let mut rows: Vec<TaxonRow> = stmt
+            .query_map(params![want], row_to_taxon)
+            .map_err(|e| format!("Challenge taxa query failed: {e}"))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        if (rows.len() as i64) < want {
+            let need = want - (rows.len() as i64);
+            let sql_any = format!(
+                "SELECT {SELECT_TAXA_COLS} FROM taxa WHERE depth >= 2 ORDER BY RANDOM() LIMIT ?1"
+            );
+            let mut stmt2 = conn
+                .prepare(&sql_any)
+                .map_err(|e| format!("Challenge fallback prepare failed: {e}"))?;
+            let extra: Vec<TaxonRow> = stmt2
+                .query_map(params![need], row_to_taxon)
+                .map_err(|e| format!("Challenge fallback query failed: {e}"))?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows.extend(extra);
+        }
+        Ok(rows)
+    })
+}
+
+#[tauri::command]
+pub fn detect_ffmpeg() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+pub async fn save_video_recording(
+    default_filename: String,
+    webm_base64: String,
+    convert_mp4: Option<bool>,
+) -> Result<Option<String>, String> {
+    let want_mp4 = convert_mp4.unwrap_or(false) && detect_ffmpeg();
+    let suggested_ext = if want_mp4 { "mp4" } else { "webm" };
+    let stem = default_filename
+        .trim_end_matches(".webm")
+        .trim_end_matches(".mp4");
+    let suggested_name = format!("{stem}.{suggested_ext}");
+
+    let picked = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_file_name(&suggested_name)
+            .add_filter(
+                if want_mp4 { "MP4 Video" } else { "WebM Video" },
+                &[suggested_ext],
+            )
+            .save_file()
+    })
+    .await
+    .map_err(|e| format!("Save dialog error: {e}"))?;
+
+    let Some(dest_path) = picked else {
+        return Ok(None);
+    };
+
+    let bytes = B64
+        .decode(webm_base64.trim())
+        .map_err(|e| format!("Invalid video base64 data: {e}"))?;
+
+    if want_mp4 || dest_path.extension().and_then(|s| s.to_str()) == Some("mp4") {
+        let tmp_webm = dest_path.with_extension("tmp_rec.webm");
+        fs::write(&tmp_webm, &bytes)
+            .map_err(|e| format!("Failed writing temp webm '{}': {e}", tmp_webm.display()))?;
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-i",
+                &tmp_webm.to_string_lossy(),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+                &dest_path.to_string_lossy(),
+            ])
+            .output();
+        let _ = fs::remove_file(&tmp_webm);
+        match status {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(format!("ffmpeg remux failed: {err}"));
+            }
+            Err(e) => return Err(format!("Failed to invoke ffmpeg: {e}")),
+        }
+    } else {
+        fs::write(&dest_path, &bytes)
+            .map_err(|e| format!("Failed writing video '{}': {e}", dest_path.display()))?;
+    }
+
+    Ok(Some(dest_path.to_string_lossy().to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1807,6 +2306,9 @@ mod tests {
                 speed: 1.05,
             },
             active_pack_id: "otl_full".to_string(),
+            xeno_canto_api_key: "xc_test_key".to_string(),
+            mcp_enabled: true,
+            mcp_port: 8775,
         };
         write_config_to_path(&path, &custom).unwrap();
         let loaded = read_config_from_path(&path).unwrap();
@@ -1931,6 +2433,9 @@ mod tests {
             "taxa",
             "ai_cache",
             "custom_taxa_overlays",
+            "specimen_cache",
+            "field_media_cache",
+            "challenge_scores",
         ];
         for table in expected {
             let count: i64 = conn
@@ -2076,6 +2581,59 @@ mod tests {
                 "Unexpected table scan in query plan: {joined}"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase4_specimen_field_media_and_challenge_tables_round_trip() {
+        let dir = temp_dir();
+        let path = dir.join("user_data.db");
+        fs::create_dir_all(&dir).unwrap();
+
+        cache_put_specimen(
+            &path,
+            "Tyrannosaurus rex",
+            "/tmp/trex.glb",
+            "glb",
+            "T. rex Skull",
+            "Smithsonian CC0",
+            "https://3d.si.edu",
+        )
+        .unwrap();
+        let spec = cache_get_specimen(&path, "Tyrannosaurus rex").unwrap().unwrap();
+        assert_eq!(spec.format, "glb");
+        assert_eq!(spec.attribution, "Smithsonian CC0");
+
+        cache_put_field_media(
+            &path,
+            &FieldMediaCached {
+                taxon_name: "Corvus corax".to_string(),
+                photo_url: Some("https://static.inaturalist.org/raven.jpg".to_string()),
+                photo_attribution: Some("(c) CC-BY".to_string()),
+                inat_taxon_id: Some(8021),
+                observation_count: Some(125000),
+                common_name: Some("Common Raven".to_string()),
+                audio_url: Some("https://xeno-canto.org/sounds/test.mp3".to_string()),
+                audio_attribution: Some("XC12345".to_string()),
+                audio_type: Some("call".to_string()),
+            },
+        )
+        .unwrap();
+        let fm = cache_get_field_media(&path, "Corvus corax").unwrap().unwrap();
+        assert_eq!(fm.inat_taxon_id, Some(8021));
+        assert_eq!(fm.audio_type.as_deref(), Some("call"));
+
+        let conn = open_db(&path).unwrap();
+        conn.execute(
+            "INSERT INTO challenge_scores (mode, score, streak, details_json, played_at) VALUES ('mrca_sniper', 4250, 4, '{}', 1000)",
+            [],
+        )
+        .unwrap();
+        let best: i64 = conn
+            .query_row("SELECT score FROM challenge_scores ORDER BY score DESC LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(best, 4250);
 
         let _ = fs::remove_dir_all(&dir);
     }

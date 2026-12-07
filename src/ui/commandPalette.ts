@@ -17,12 +17,14 @@ export interface CommandPaletteDeps {
   onCompareHits?: (a: TaxonSearchHit, b: TaxonSearchHit) => void;
   onSwitchLayout: (mode: LayoutMode) => void;
   onToggleOverlay: (
-    key: "iucn" | "paleo" | "sandbox" | "extinct" | "traits"
+    key: "iucn" | "paleo" | "sandbox" | "extinct" | "traits" | "reticulate"
   ) => void;
   onLaunchTour: (tourId: string) => void;
   onOpenImportExport: () => void;
   onOpenSettings: (tab?: "ai" | "packs") => void;
   onCreateWorkspace: (name: string) => void;
+  onOpenChallenge?: (mode?: "mrca" | "degrees") => void;
+  onToggleVideoRecord?: () => void;
 }
 
 function fuzzyScore(text: string, query: string): number {
@@ -111,6 +113,36 @@ export class CommandPaletteController {
         label: "Layout: Sunburst / Icicle",
         category: "Layout",
         run: () => this.deps.onSwitchLayout("sunburst"),
+      },
+      {
+        id: "layout-helix3d",
+        label: "Layout: 3D Time-Helix (Cone of Life)",
+        category: "Layout",
+        run: () => this.deps.onSwitchLayout("helix3d"),
+      },
+      {
+        id: "tog-reticulate",
+        label: "Toggle Reticulate Evolution Web (Endosymbiosis / HGT / Hybridization)",
+        category: "Overlay",
+        run: () => this.deps.onToggleOverlay("reticulate"),
+      },
+      {
+        id: "challenge-mrca",
+        label: "Play Deep Time Challenge: MRCA Sniper",
+        category: "Challenge",
+        run: () => this.deps.onOpenChallenge?.("mrca"),
+      },
+      {
+        id: "challenge-degrees",
+        label: "Play Deep Time Challenge: 6 Degrees of Evolution",
+        category: "Challenge",
+        run: () => this.deps.onOpenChallenge?.("degrees"),
+      },
+      {
+        id: "record-video",
+        label: "Toggle 60 FPS Video Recording",
+        category: "Export",
+        run: () => this.deps.onToggleVideoRecord?.(),
       },
       {
         id: "tog-iucn",

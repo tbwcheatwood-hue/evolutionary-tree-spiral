@@ -4,12 +4,14 @@ import {
   IUCN_COLORS,
   SYNAPOMORPHY_TRAITS,
 } from "../data/species";
+import { RETICULATE_EVENTS, RETICULATE_STYLE } from "../data/reticulateEvents";
 import { appState } from "../state";
 import type {
   CameraState,
   IucnCode,
   LayoutMode,
   LayoutNodeSnapshot,
+  ReticulateEvent,
   TaxonNode,
 } from "../types";
 import {
@@ -94,6 +96,19 @@ export class SpiralRenderer {
     screenX: number,
     screenY: number
   ) => void;
+  private onSelectReticulate?: (ev: ReticulateEvent) => void;
+  private reticulateHits: {
+    ev: ReticulateEvent;
+    x0: number;
+    y0: number;
+    cpx: number;
+    cpy: number;
+    x1: number;
+    y1: number;
+    mx: number;
+    my: number;
+  }[] = [];
+  private paused = false;
   private lastStreamCam = { x: NaN, y: NaN, zoom: NaN };
   private cameraSettledNotified = true;
   private isLodMode = false;
@@ -192,6 +207,18 @@ export class SpiralRenderer {
 
   public getOverlayCanvas(): HTMLCanvasElement {
     return this.overlayCanvas;
+  }
+
+  public getGlCanvas(): HTMLCanvasElement {
+    return this.glCanvas;
+  }
+
+  public setPaused(paused: boolean): void {
+    this.paused = paused;
+  }
+
+  public setReticulateHandler(cb: (ev: ReticulateEvent) => void): void {
+    this.onSelectReticulate = cb;
   }
 
   public getCompositePngBlob(): Promise<Blob | null> {
@@ -425,7 +452,9 @@ export class SpiralRenderer {
       this.cameraSettledNotified = false;
     } else {
       this.hoveredNode = this.hitTest(mx, my);
-      this.overlayCanvas.style.cursor = this.hoveredNode ? "pointer" : "grab";
+      const retHit = !this.hoveredNode ? this.hitTestReticulate(mx, my) : null;
+      this.overlayCanvas.style.cursor =
+        this.hoveredNode || retHit ? "pointer" : "grab";
       if (this.hoveredNode?.isBud) {
         this.onHoverBud?.(this.hoveredNode, e.clientX, e.clientY);
       } else {
@@ -439,8 +468,17 @@ export class SpiralRenderer {
     this.isDragging = false;
     if (!this.dragMoved) {
       const rect = this.overlayCanvas.getBoundingClientRect();
-      const hit = this.hitTest(e.clientX - rect.left, e.clientY - rect.top);
-      if (hit) this.fitToNode(hit);
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const hit = this.hitTest(sx, sy);
+      if (hit) {
+        this.fitToNode(hit);
+      } else {
+        const retHit = this.hitTestReticulate(sx, sy);
+        if (retHit) {
+          this.onSelectReticulate?.(retHit);
+        }
+      }
     }
   };
 
@@ -1160,10 +1198,130 @@ export class SpiralRenderer {
       );
     }
 
+    this.drawReticulateWeb();
     this.drawSpeculativeBranches();
   }
 
+  private hitTestReticulate(sx: number, sy: number): ReticulateEvent | null {
+    if (!appState.showReticulate || this.reticulateHits.length === 0) return null;
+    for (const h of this.reticulateHits) {
+      if (Math.hypot(sx - h.mx, sy - h.my) <= 14) return h.ev;
+      for (let i = 1; i <= 10; i++) {
+        const t = i / 11;
+        const mt = 1 - t;
+        const bx = mt * mt * h.x0 + 2 * mt * t * h.cpx + t * t * h.x1;
+        const by = mt * mt * h.y0 + 2 * mt * t * h.cpy + t * t * h.y1;
+        if (Math.hypot(sx - bx, sy - by) <= 9) return h.ev;
+      }
+    }
+    return null;
+  }
+
+  private drawReticulateWeb(): void {
+    this.reticulateHits = [];
+    if (!appState.showReticulate) return;
+
+    const byName = new Map<string, TaxonNode>();
+    for (const n of this.allNodes) {
+      const k = n.name.toLowerCase();
+      if (!byName.has(k)) byName.set(k, n);
+    }
+
+    const ctx = this.ctx;
+    ctx.save();
+    const dashOffset = -(performance.now() * 0.03) % 24;
+
+    for (const ev of RETICULATE_EVENTS) {
+      if (appState.timeMya > 0 && ev.mya < appState.timeMya) continue;
+      const donor = byName.get(ev.donorName.toLowerCase());
+      const recip = byName.get(ev.recipientName.toLowerCase());
+      if (!donor || !recip) continue;
+
+      const p0 = this.worldToScreen(donor.x, donor.y);
+      const p1 = this.worldToScreen(recip.x, recip.y);
+      if (
+        (p0.x < -120 && p1.x < -120) ||
+        (p0.x > this.width + 120 && p1.x > this.width + 120) ||
+        (p0.y < -120 && p1.y < -120) ||
+        (p0.y > this.height + 120 && p1.y > this.height + 120)
+      ) {
+        continue;
+      }
+
+      const dx = p1.x - p0.x;
+      const dy = p1.y - p0.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 6) continue;
+
+      const nx = -dy / dist;
+      const ny = dx / dist;
+      const lift = Math.min(180, Math.max(36, dist * 0.28));
+      const cpx = (p0.x + p1.x) * 0.5 + nx * lift;
+      const cpy = (p0.y + p1.y) * 0.5 + ny * lift;
+      const mx = 0.25 * p0.x + 0.5 * cpx + 0.25 * p1.x;
+      const my = 0.25 * p0.y + 0.5 * cpy + 0.25 * p1.y;
+
+      const st = RETICULATE_STYLE[ev.mechanism];
+      this.reticulateHits.push({
+        ev,
+        x0: p0.x,
+        y0: p0.y,
+        cpx,
+        cpy,
+        x1: p1.x,
+        y1: p1.y,
+        mx,
+        my,
+      });
+
+      ctx.strokeStyle = st.glow;
+      ctx.lineWidth = 4;
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 0.4;
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y);
+      ctx.quadraticCurveTo(cpx, cpy, p1.x, p1.y);
+      ctx.stroke();
+
+      ctx.strokeStyle = st.color;
+      ctx.lineWidth = 1.9;
+      ctx.setLineDash([7, 5]);
+      ctx.lineDashOffset = dashOffset;
+      ctx.globalAlpha = 0.92;
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y);
+      ctx.quadraticCurveTo(cpx, cpy, p1.x, p1.y);
+      ctx.stroke();
+
+      // Midpoint node pill
+      ctx.setLineDash([]);
+      ctx.fillStyle = "rgba(10, 14, 22, 0.92)";
+      ctx.strokeStyle = st.color;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(mx, my, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = st.color;
+      ctx.font = "700 9px ui-monospace, monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(
+        `${ev.mechanism === "hgt" ? "HGT" : ev.mechanism === "endosymbiosis" ? "SYMB" : "HYB"} · ${ev.donorName} → ${ev.recipientName}`,
+        mx,
+        my - 9
+      );
+    }
+
+    ctx.restore();
+  }
+
   private animate = (): void => {
+    if (this.paused) {
+      this.rafId = requestAnimationFrame(this.animate);
+      return;
+    }
     // Handle smooth 450ms layout morphing
     if (this.morphFrom && this.morphTo) {
       const elapsed = performance.now() - this.morphStartMs;

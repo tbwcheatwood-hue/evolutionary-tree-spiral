@@ -3,9 +3,12 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AlignmentResult,
   AppConfig,
+  BioacousticsResult,
+  ChallengeScore,
   ChatMessage,
   ConservationResult,
   ExpandCladeResult,
+  FieldMediaResult,
   FieldNote,
   FossilResult,
   HealthCheckResult,
@@ -13,11 +16,16 @@ import type {
   LocateTaxonResult,
   LodQueryRequest,
   LodViewportBatch,
+  McpComparePayload,
+  McpFlyToPayload,
+  McpSetTimePayload,
+  McpStatus,
   MrcaPackResult,
   PackBuildProgress,
   PackInfo,
   SilhouetteResult,
   SpeciesRecord,
+  SpecimenResult,
   TaxonRow,
   TaxonSearchHit,
   TtsSpeakResult,
@@ -47,6 +55,9 @@ export const DEFAULT_CONFIG: AppConfig = {
     voice: "father_fox",
     speed: 1.0,
   },
+  xeno_canto_api_key: "",
+  mcp_enabled: false,
+  mcp_port: 8770,
 };
 
 export function isTauriRuntime(): boolean {
@@ -492,4 +503,234 @@ export async function getTaxonByName(
 ): Promise<TaxonRow | null> {
   if (!isTauriRuntime()) return null;
   return invoke<TaxonRow | null>("get_taxon_by_name", { scientificName });
+}
+
+export async function pickSpecimenFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("pick_specimen_file");
+}
+
+export async function importLocalSpecimen(
+  taxonName: string,
+  sourcePath: string
+): Promise<SpecimenResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Specimen import requires the Tauri desktop shell");
+  }
+  return invoke<SpecimenResult>("import_local_specimen", {
+    taxonName,
+    sourcePath,
+  });
+}
+
+export async function saveDroppedSpecimenBytes(
+  taxonName: string,
+  filename: string,
+  dataBase64: string
+): Promise<SpecimenResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Specimen import requires the Tauri desktop shell");
+  }
+  return invoke<SpecimenResult>("save_dropped_specimen_bytes", {
+    taxonName,
+    filename,
+    dataBase64,
+  });
+}
+
+export async function fetchTaxonSpecimen(
+  taxonName: string
+): Promise<SpecimenResult> {
+  if (!isTauriRuntime()) {
+    return {
+      found: false,
+      taxon_name: taxonName,
+      format: "",
+      title: "",
+      attribution: "",
+      source_url: "",
+      file_path: "",
+      data_base64: null,
+      cached: false,
+      error: "Requires Tauri desktop shell",
+    };
+  }
+  return invoke<SpecimenResult>("fetch_taxon_specimen", { taxonName });
+}
+
+export async function getInaturalistMedia(
+  taxonName: string
+): Promise<FieldMediaResult | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<FieldMediaResult>("get_inaturalist_media", { taxonName });
+}
+
+export async function getTaxonBioacoustics(
+  taxonName: string,
+  apiKey?: string
+): Promise<BioacousticsResult> {
+  if (!isTauriRuntime()) {
+    return {
+      taxon_name: taxonName,
+      found: false,
+      audio_url: null,
+      attribution: null,
+      sound_type: null,
+      requires_api_key: false,
+      cached: false,
+      note: "Requires Tauri desktop shell",
+    };
+  }
+  return invoke<BioacousticsResult>("get_taxon_bioacoustics", {
+    taxonName,
+    apiKey: apiKey ?? null,
+  });
+}
+
+export async function ttsSynthesizeWavBase64(params: {
+  baseUrl: string;
+  voice: string;
+  speed: number;
+  text: string;
+}): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("TTS synthesis requires the Tauri desktop shell");
+  }
+  return invoke<string>("tts_synthesize_wav_base64", {
+    baseUrl: params.baseUrl,
+    voice: params.voice,
+    speed: params.speed,
+    text: params.text,
+  });
+}
+
+export async function detectFfmpeg(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("detect_ffmpeg");
+}
+
+export async function saveVideoRecording(
+  defaultFilename: string,
+  webmBase64: string,
+  convertMp4 = false
+): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    throw new Error("Video export requires the Tauri desktop shell");
+  }
+  return invoke<string | null>("save_video_recording", {
+    defaultFilename,
+    webmBase64,
+    convertMp4,
+  });
+}
+
+export async function mcpStart(port?: number): Promise<McpStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      running: false,
+      port: port ?? 8770,
+      endpoint: "",
+      tool_calls: 0,
+      client_config: "",
+      error: "Requires Tauri desktop shell",
+    };
+  }
+  return invoke<McpStatus>("mcp_start", { port: port ?? null });
+}
+
+export async function mcpStop(): Promise<McpStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      running: false,
+      port: 8770,
+      endpoint: "",
+      tool_calls: 0,
+      client_config: "",
+      error: null,
+    };
+  }
+  return invoke<McpStatus>("mcp_stop");
+}
+
+export async function mcpStatus(): Promise<McpStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      running: false,
+      port: 8770,
+      endpoint: "",
+      tool_calls: 0,
+      client_config: "",
+      error: null,
+    };
+  }
+  return invoke<McpStatus>("mcp_status");
+}
+
+export async function subscribeMcpEvents(handlers: {
+  onFlyTo?: (payload: McpFlyToPayload) => void;
+  onCompare?: (payload: McpComparePayload) => void;
+  onSetTime?: (payload: McpSetTimePayload) => void;
+}): Promise<UnlistenFn[]> {
+  if (!isTauriRuntime()) return [];
+  const unlisteners: UnlistenFn[] = [];
+  if (handlers.onFlyTo) {
+    unlisteners.push(
+      await listen<McpFlyToPayload>("mcp-fly-to-taxon", (e) =>
+        handlers.onFlyTo!(e.payload)
+      )
+    );
+  }
+  if (handlers.onCompare) {
+    unlisteners.push(
+      await listen<McpComparePayload>("mcp-compare-clades", (e) =>
+        handlers.onCompare!(e.payload)
+      )
+    );
+  }
+  if (handlers.onSetTime) {
+    unlisteners.push(
+      await listen<McpSetTimePayload>("mcp-set-time", (e) =>
+        handlers.onSetTime!(e.payload)
+      )
+    );
+  }
+  return unlisteners;
+}
+
+export async function saveChallengeScore(
+  mode: string,
+  score: number,
+  streak: number,
+  detailsJson: string
+): Promise<ChallengeScore> {
+  if (!isTauriRuntime()) {
+    return {
+      id: Date.now(),
+      mode,
+      score,
+      streak,
+      details_json: detailsJson,
+      played_at: Math.floor(Date.now() / 1000),
+    };
+  }
+  return invoke<ChallengeScore>("save_challenge_score", {
+    mode,
+    score,
+    streak,
+    detailsJson,
+  });
+}
+
+export async function listChallengeScores(
+  limit = 15
+): Promise<ChallengeScore[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ChallengeScore[]>("list_challenge_scores", { limit });
+}
+
+export async function getRandomChallengeTaxa(
+  count = 16
+): Promise<TaxonRow[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<TaxonRow[]>("get_random_challenge_taxa", { count });
 }

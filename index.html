@@ -9,6 +9,7 @@
     <!-- Dual-layer Canvas Stack: WebGL2 instanced geometry + 2D crisp labels & silhouettes -->
     <canvas id="glCanvas" aria-label="Evolutionary Tree WebGL2 Renderer"></canvas>
     <canvas id="overlayCanvas" aria-label="Evolutionary Tree Overlay"></canvas>
+    <div id="helix3dHost" class="helix3d-host hidden" aria-label="3D Time-Helix Cone of Life"></div>
     <div id="budPreviewTooltip" class="bud-preview-tooltip hidden"></div>
 
     <!-- Top HUD Bar -->
@@ -25,6 +26,7 @@
             <button type="button" class="layout-btn" data-layout="cladogram" title="Rectangular Cladogram">Clado</button>
             <button type="button" class="layout-btn" data-layout="chronogram" title="Time-Calibrated Chronogram">Chrono</button>
             <button type="button" class="layout-btn" data-layout="sunburst" title="Radial Sunburst Ring">Sunburst</button>
+            <button type="button" class="layout-btn" data-layout="helix3d" title="3D Time-Helix Cone of Life">3D Helix</button>
           </div>
         </div>
         <nav class="breadcrumbs" id="breadcrumbs" aria-label="Taxonomic lineage"></nav>
@@ -45,7 +47,10 @@
           <button id="toggleSandboxBtn" class="hud-btn sandbox-toggle" type="button" title="What-If Extinction Sandbox">Sandbox</button>
           <button id="toggleExtinctBtn" class="hud-btn active" type="button" title="Big Five Extinction Bands">Extinctions</button>
           <button id="toggleTraitsBtn" class="hud-btn active" type="button" title="Synapomorphy Traits">Traits</button>
+          <button id="toggleReticulateBtn" class="hud-btn" type="button" title="Reticulate Evolution Web (Endosymbiosis / HGT / Hybridization)">Reticulate Web</button>
           <button id="openToursBtn" class="hud-btn" type="button" title="Guided Deep Time Tours">Tours</button>
+          <button id="openChallengeBtn" class="hud-btn" type="button" title="Deep Time Challenge Game">Challenge</button>
+          <button id="recordVideoBtn" class="hud-btn" type="button" title="Record 60 FPS Video / Narrated Tour">● Rec</button>
           <button id="openImportExportBtn" class="hud-btn" type="button" title="Import Newick/JSON or Export SVG/PNG">I/O</button>
           <button id="openPaletteBtn" class="hud-btn" type="button" title="Command Palette (Ctrl+K)">⌘K</button>
         </div>
@@ -120,16 +125,28 @@
       <p id="detailFact" class="detail-fact"></p>
       <div id="detailTraitBox" class="detail-trait-box hidden"></div>
 
+      <div id="detailFieldPhotoBox" class="field-photo-box hidden">
+        <img id="detailFieldPhotoImg" class="field-photo-img" alt="Taxon field photograph" />
+        <div id="detailFieldPhotoAttr" class="field-photo-attr"></div>
+      </div>
+
+      <div id="detailBioacousticsBox" class="bioacoustics-box hidden">
+        <button id="detailBioPlayBtn" class="mini-btn" type="button">▶ Play Call</button>
+        <canvas id="detailBioWaveCanvas" width="180" height="24"></canvas>
+        <div id="detailBioAttr" class="bio-attr"></div>
+      </div>
+
       <div class="children-section">
         <div id="childrenTitle" class="section-label">Domain Branches</div>
         <div id="childrenList" class="children-list"></div>
       </div>
 
-      <!-- Detail Tabs: AI / Molecular / Field Notes -->
+      <!-- Detail Tabs: AI / Molecular / 3D / Field Notes -->
       <div class="detail-tabs" role="tablist">
         <button type="button" class="detail-tab-btn active" data-tab="ai">AI Co-Pilot</button>
         <button type="button" class="detail-tab-btn" data-tab="molecular">Molecular</button>
-        <button type="button" class="detail-tab-btn" data-tab="notes">Field Notes</button>
+        <button type="button" class="detail-tab-btn" data-tab="specimen">3D Mesh</button>
+        <button type="button" class="detail-tab-btn" data-tab="notes">Notes</button>
       </div>
 
       <!-- AI Tab -->
@@ -187,6 +204,20 @@
         </div>
         <div id="molStats" class="mol-stats">Select a marker and target taxon to align.</div>
         <div id="molRibbon" class="mol-ribbon"></div>
+      </section>
+
+      <!-- 3D Specimen Tab -->
+      <section id="specimenSection" class="tab-section hidden">
+        <div id="specimenMeta" class="muted-note">Select a taxon or drop a .glb / .stl file below.</div>
+        <div id="specimenInlineViewport" class="specimen-viewport" title="Drag and drop .glb/.gltf/.stl here"></div>
+        <div class="specimen-controls-row">
+          <button id="specimenImportBtn" class="ai-btn" type="button">Import .glb/.stl</button>
+          <button id="specimenCompareBtn" class="ai-btn accent" type="button">Side-by-Side Compare</button>
+          <label class="checkbox-row mini-check">
+            <input id="specimenWireframeChk" type="checkbox" />
+            <span>Wireframe</span>
+          </label>
+        </div>
       </section>
 
       <!-- Markdown Field Notes Tab -->
@@ -366,6 +397,32 @@
           <div class="tts-test-row">
             <button id="settingsTtsTestBtn" class="hud-btn" type="button">Test Voice Output</button>
           </div>
+
+          <div class="settings-divider"></div>
+          <div class="settings-section-title"><span>Living World Bioacoustics (Xeno-canto v3)</span></div>
+          <div class="form-grid">
+            <label>
+              Xeno-canto API v3 Key (optional, free registration)
+              <input id="settingsXenoCantoKeyInput" type="password" placeholder="Paste Xeno-canto v3 key for live animal calls" />
+            </label>
+          </div>
+
+          <div class="settings-divider"></div>
+          <div class="settings-section-title">
+            <span>Local MCP Server (127.0.0.1 Streamable HTTP/SSE)</span>
+            <button id="settingsMcpCopyBtn" class="mini-btn" type="button">Copy Client Config</button>
+          </div>
+          <div class="form-grid two-col">
+            <label class="checkbox-row">
+              <input id="settingsMcpEnabled" type="checkbox" />
+              <span>Enable Local MCP Server for AI Agents</span>
+            </label>
+            <label>
+              MCP Port
+              <input id="settingsMcpPortInput" type="number" min="1024" max="65535" value="8770" />
+            </label>
+          </div>
+          <div id="settingsMcpStatusText" class="settings-status">MCP Stopped</div>
           </div>
 
           <div id="settingsPacksTab" class="hidden">
@@ -434,7 +491,71 @@
             <button id="ieImportJsonBtn" class="hud-btn active" type="button">Import JSON</button>
             <button id="ieExportSvgBtn" class="hud-btn" type="button">Export Vector SVG</button>
             <button id="ieExportPngBtn" class="hud-btn" type="button">Export High-Res PNG</button>
+            <button id="ieRecordVideoBtn" class="hud-btn accent" type="button" style="grid-column: span 2;">Record 60 FPS Video (.mp4 / .webm)</button>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Reticulate Evolution Event Card -->
+    <aside id="reticulateCard" class="reticulate-card hidden" aria-label="Reticulate Evolution Event">
+      <div class="reticulate-head">
+        <span id="reticulateBadge" class="reticulate-badge">Endosymbiosis</span>
+        <button id="reticulateCloseBtn" class="icon-close-btn" type="button">✕</button>
+      </div>
+      <h4 id="reticulateTitle" class="reticulate-title"></h4>
+      <p id="reticulateSummary" class="reticulate-summary"></p>
+      <div id="reticulateEvidence" class="reticulate-evidence"></div>
+      <div class="reticulate-actions">
+        <button id="reticulateFlyDonorBtn" class="mini-btn" type="button">Fly to Donor</button>
+        <button id="reticulateFlyRecipBtn" class="mini-btn" type="button">Fly to Recipient</button>
+      </div>
+    </aside>
+
+    <!-- Side-by-Side 3D Specimen Compare Modal -->
+    <div id="specimenCompareModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Compare 3D Specimens">
+      <div class="modal-card wide-modal">
+        <div class="modal-head">
+          <h3>Comparative 3D Specimen Lab</h3>
+          <button id="specimenCompareCloseBtn" class="icon-close-btn" type="button">✕</button>
+        </div>
+        <div class="specimen-compare-toolbar">
+          <label class="checkbox-row mini-check">
+            <input id="specimenSyncOrbitChk" type="checkbox" checked />
+            <span>Synced Orbit</span>
+          </label>
+          <label class="checkbox-row mini-check">
+            <input id="specimenCaliperChk" type="checkbox" />
+            <span>2-Point 3D Caliper</span>
+          </label>
+          <button id="specimenLoadPrimaryBtn" class="mini-btn" type="button">Load Specimen A</button>
+          <button id="specimenLoadCompareBtn" class="mini-btn" type="button">Load Specimen B</button>
+        </div>
+        <div id="specimenCaliperReadout" class="muted-note">Enable 2-Point Caliper to measure landmarks.</div>
+        <div class="specimen-compare-grid">
+          <div id="specimenPrimaryHost" class="specimen-viewport tall" title="Drop Specimen A .glb/.stl"></div>
+          <div id="specimenCompareHost" class="specimen-viewport tall" title="Drop Specimen B .glb/.stl"></div>
+        </div>
+        <div id="specimenCompareStatus" class="muted-note"></div>
+      </div>
+    </div>
+
+    <!-- Deep Time Challenge Mode Modal -->
+    <div id="challengeModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Deep Time Challenge">
+      <div class="modal-card wide-modal challenge-modal">
+        <div class="modal-head">
+          <h3>Deep Time Evolutionary Challenge</h3>
+          <button id="challengeCloseBtn" class="icon-close-btn" type="button">✕</button>
+        </div>
+        <div class="settings-tabs" role="tablist">
+          <button id="challengeTabMrca" type="button" class="settings-tab-btn active">MRCA Sniper</button>
+          <button id="challengeTabDegrees" type="button" class="settings-tab-btn">6 Degrees of Evolution</button>
+        </div>
+        <div class="modal-body">
+          <div id="challengeBody"></div>
+          <div class="settings-divider"></div>
+          <div class="settings-section-title"><span>High Score Leaderboard (SQLite)</span></div>
+          <div id="challengeLeaderboard" class="challenge-leaderboard"></div>
         </div>
       </div>
     </div>

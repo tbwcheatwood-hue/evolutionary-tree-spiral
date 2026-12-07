@@ -1,10 +1,15 @@
 use crate::storage::{
-    cache_get_conservation, cache_get_fossils, cache_get_media_full, cache_get_sequence,
-    cache_list_conservation, cache_put_conservation, cache_put_fossils, cache_put_media,
-    cache_put_sequence, db_path, now_ms, ConservationCached,
+    cache_get_conservation, cache_get_field_media, cache_get_fossils, cache_get_media_full,
+    cache_get_sequence, cache_get_specimen, cache_list_conservation, cache_put_conservation,
+    cache_put_field_media, cache_put_fossils, cache_put_media, cache_put_sequence,
+    cache_put_specimen, db_path, now_ms, sanitize_pack_id, specimens_dir, ConservationCached,
+    FieldMediaCached, SpecimenResult,
 };
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::fs;
+use std::path::Path;
 use std::time::Duration;
 use tauri::AppHandle;
 
@@ -773,6 +778,511 @@ pub async fn put_molecular_sequence(
     cache_put_sequence(&path, &taxon_id, &marker, &sequence, &source)
 }
 
+/* =====================================================================
+ * Phase 4: Open-Access 3D Specimen Fetcher, iNaturalist & Xeno-canto v3
+ * ===================================================================== */
+
+pub fn fetch_fossils_cached_or_fallback(
+    user_db_path: &Path,
+    taxon_name: &str,
+) -> Result<FossilResult, String> {
+    let clean = taxon_name.trim().to_string();
+    if let Ok(Some(json_str)) = cache_get_fossils(user_db_path, &clean) {
+        if let Ok(parsed) = serde_json::from_str::<Vec<FossilOccurrence>>(&json_str) {
+            return Ok(FossilResult {
+                taxon_name: clean,
+                occurrences: parsed,
+                cached: true,
+                offline_fallback: false,
+            });
+        }
+    }
+    Ok(FossilResult {
+        taxon_name: clean.clone(),
+        occurrences: offline_fossil_fallback(&clean),
+        cached: false,
+        offline_fallback: true,
+    })
+}
+
+fn find_glb_url_in_json(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let low = s.to_lowercase();
+            if (low.starts_with("https://") || low.starts_with("http://"))
+                && (low.ends_with(".glb") || low.contains(".glb?"))
+            {
+                Some(s.clone())
+            } else {
+                None
+            }
+        }
+        Value::Array(arr) => arr.iter().find_map(find_glb_url_in_json),
+        Value::Object(map) => map.values().find_map(find_glb_url_in_json),
+        _ => None,
+    }
+}
+
+#[tauri::command]
+pub async fn fetch_taxon_specimen(
+    app: AppHandle,
+    taxon_name: String,
+) -> Result<SpecimenResult, String> {
+    let clean = taxon_name.trim().to_string();
+    if clean.is_empty() {
+        return Err("Taxon name cannot be empty".to_string());
+    }
+    let udb = db_path(&app)?;
+
+    if let Ok(Some(cached)) = cache_get_specimen(&udb, &clean) {
+        let p = Path::new(&cached.file_path);
+        if p.exists() {
+            if let Ok(bytes) = fs::read(p) {
+                return Ok(SpecimenResult {
+                    found: true,
+                    taxon_name: clean,
+                    format: cached.format,
+                    title: cached.title,
+                    attribution: cached.attribution,
+                    source_url: cached.source_url,
+                    file_path: cached.file_path,
+                    data_base64: Some(B64.encode(&bytes)),
+                    cached: true,
+                    error: None,
+                });
+            }
+        }
+    }
+
+    let client = http_client();
+    let encoded = percent_encode(&clean);
+    let mut found_url: Option<(String, String, String, String)> = None;
+
+    // 1. Smithsonian Open Access 3D search (CC0 GLB assets)
+    let si_url = format!(
+        "https://api.si.edu/openaccess/api/v1.0/search?q={encoded}+AND+online_media_type:3D_Models&rows=3"
+    );
+    if let Ok(resp) = client.get(&si_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.json::<Value>().await {
+                if let Some(glb) = find_glb_url_in_json(&body) {
+                    found_url = Some((
+                        glb.clone(),
+                        format!("{clean} (Smithsonian 3D)"),
+                        "Smithsonian Open Access (CC0)".to_string(),
+                        "https://3d.si.edu".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. MorphoSource open-access search fallback
+    if found_url.is_none() {
+        let ms_url = format!(
+            "https://www.morphosource.org/api/media?search={encoded}&per_page=3"
+        );
+        if let Ok(resp) = client.get(&ms_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.json::<Value>().await {
+                    if let Some(glb) = find_glb_url_in_json(&body) {
+                        found_url = Some((
+                            glb.clone(),
+                            format!("{clean} (MorphoSource)"),
+                            "MorphoSource Open Access (CC-BY)".to_string(),
+                            "https://www.morphosource.org".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let Some((glb_url, title, attribution, source_url)) = found_url else {
+        return Ok(SpecimenResult {
+            found: false,
+            taxon_name: clean,
+            format: "glb".to_string(),
+            title: String::new(),
+            attribution: String::new(),
+            source_url: String::new(),
+            file_path: String::new(),
+            data_base64: None,
+            cached: false,
+            error: Some(
+                "No open-access GLB found online; drag-and-drop or import a local .glb/.gltf/.stl scan."
+                    .to_string(),
+            ),
+        });
+    };
+
+    let Ok(dl) = client.get(&glb_url).send().await else {
+        return Ok(SpecimenResult {
+            found: false,
+            taxon_name: clean,
+            format: "glb".to_string(),
+            title,
+            attribution,
+            source_url,
+            file_path: String::new(),
+            data_base64: None,
+            cached: false,
+            error: Some("Failed downloading remote .glb specimen".to_string()),
+        });
+    };
+    if !dl.status().is_success() {
+        return Ok(SpecimenResult {
+            found: false,
+            taxon_name: clean,
+            format: "glb".to_string(),
+            title,
+            attribution,
+            source_url,
+            file_path: String::new(),
+            data_base64: None,
+            cached: false,
+            error: Some(format!("Specimen server HTTP {}", dl.status())),
+        });
+    }
+    let bytes = dl
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading .glb bytes: {e}"))?;
+    let dest = specimens_dir(&app)?.join(format!("{}.glb", sanitize_pack_id(&clean)));
+    fs::write(&dest, &bytes)
+        .map_err(|e| format!("Failed caching .glb specimen: {e}"))?;
+    let dest_str = dest.to_string_lossy().to_string();
+    let _ = cache_put_specimen(&udb, &clean, &dest_str, "glb", &title, &attribution, &source_url);
+
+    Ok(SpecimenResult {
+        found: true,
+        taxon_name: clean,
+        format: "glb".to_string(),
+        title,
+        attribution,
+        source_url,
+        file_path: dest_str,
+        data_base64: Some(B64.encode(&bytes)),
+        cached: false,
+        error: None,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FieldMediaResult {
+    pub taxon_name: String,
+    pub photo_url: Option<String>,
+    pub photo_attribution: Option<String>,
+    pub inat_taxon_id: Option<i64>,
+    pub observation_count: Option<i64>,
+    pub common_name: Option<String>,
+    pub cached: bool,
+}
+
+pub fn parse_inaturalist_response(body: &Value, taxon_name: &str) -> FieldMediaResult {
+    let first = body
+        .get("results")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first());
+
+    let Some(item) = first else {
+        return FieldMediaResult {
+            taxon_name: taxon_name.to_string(),
+            photo_url: None,
+            photo_attribution: None,
+            inat_taxon_id: None,
+            observation_count: None,
+            common_name: None,
+            cached: false,
+        };
+    };
+
+    let inat_taxon_id = item.get("id").and_then(|v| v.as_i64());
+    let observation_count = item.get("observations_count").and_then(|v| v.as_i64());
+    let common_name = item
+        .get("preferred_common_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string());
+    let default_photo = item.get("default_photo");
+    let photo_url = default_photo
+        .and_then(|p| {
+            p.get("medium_url")
+                .or_else(|| p.get("url"))
+                .and_then(|v| v.as_str())
+        })
+        .map(|s| s.to_string());
+    let photo_attribution = default_photo
+        .and_then(|p| p.get("attribution").and_then(|v| v.as_str()))
+        .map(|s| s.to_string());
+
+    FieldMediaResult {
+        taxon_name: taxon_name.to_string(),
+        photo_url,
+        photo_attribution,
+        inat_taxon_id,
+        observation_count,
+        common_name,
+        cached: false,
+    }
+}
+
+#[tauri::command]
+pub async fn get_inaturalist_media(
+    app: AppHandle,
+    taxon_name: String,
+) -> Result<FieldMediaResult, String> {
+    let clean = taxon_name.trim().to_string();
+    if clean.is_empty() {
+        return Err("Taxon name cannot be empty".to_string());
+    }
+    let udb = db_path(&app)?;
+
+    if let Ok(Some(cached)) = cache_get_field_media(&udb, &clean) {
+        if cached.photo_url.is_some() || cached.inat_taxon_id.is_some() {
+            return Ok(FieldMediaResult {
+                taxon_name: clean,
+                photo_url: cached.photo_url,
+                photo_attribution: cached.photo_attribution,
+                inat_taxon_id: cached.inat_taxon_id,
+                observation_count: cached.observation_count,
+                common_name: cached.common_name,
+                cached: true,
+            });
+        }
+    }
+
+    let client = http_client();
+    let url = format!(
+        "https://api.inaturalist.org/v1/taxa?q={}&per_page=1",
+        percent_encode(&clean)
+    );
+    let resp = match client.get(&url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        _ => {
+            return Ok(FieldMediaResult {
+                taxon_name: clean,
+                photo_url: None,
+                photo_attribution: None,
+                inat_taxon_id: None,
+                observation_count: None,
+                common_name: None,
+                cached: false,
+            });
+        }
+    };
+
+    let Ok(body) = resp.json::<Value>().await else {
+        return Ok(FieldMediaResult {
+            taxon_name: clean,
+            photo_url: None,
+            photo_attribution: None,
+            inat_taxon_id: None,
+            observation_count: None,
+            common_name: None,
+            cached: false,
+        });
+    };
+
+    let parsed = parse_inaturalist_response(&body, &clean);
+    if parsed.photo_url.is_some() || parsed.inat_taxon_id.is_some() {
+        let _ = cache_put_field_media(
+            &udb,
+            &FieldMediaCached {
+                taxon_name: clean.clone(),
+                photo_url: parsed.photo_url.clone(),
+                photo_attribution: parsed.photo_attribution.clone(),
+                inat_taxon_id: parsed.inat_taxon_id,
+                observation_count: parsed.observation_count,
+                common_name: parsed.common_name.clone(),
+                audio_url: None,
+                audio_attribution: None,
+                audio_type: None,
+            },
+        );
+    }
+
+    Ok(parsed)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BioacousticsResult {
+    pub taxon_name: String,
+    pub found: bool,
+    pub audio_url: Option<String>,
+    pub attribution: Option<String>,
+    pub sound_type: Option<String>,
+    pub requires_api_key: bool,
+    pub cached: bool,
+    pub note: Option<String>,
+}
+
+pub fn build_xeno_canto_v3_url(scientific_name: &str, api_key: &str) -> String {
+    let sp_query = format!("sp:\"{}\"", scientific_name.trim());
+    format!(
+        "https://xeno-canto.org/api/3/recordings?query={}&key={}",
+        percent_encode(&sp_query),
+        percent_encode(api_key.trim())
+    )
+}
+
+pub fn parse_xeno_canto_v3_response(body: &Value, taxon_name: &str) -> BioacousticsResult {
+    let first = body
+        .get("recordings")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first());
+
+    let Some(rec) = first else {
+        return BioacousticsResult {
+            taxon_name: taxon_name.to_string(),
+            found: false,
+            audio_url: None,
+            attribution: None,
+            sound_type: None,
+            requires_api_key: false,
+            cached: false,
+            note: Some("No Xeno-canto recordings found for this taxon.".to_string()),
+        };
+    };
+
+    let raw_file = rec
+        .get("file")
+        .and_then(|v| v.as_str())
+        .map(|s| {
+            if s.starts_with("//") {
+                format!("https:{s}")
+            } else {
+                s.to_string()
+            }
+        });
+    let id = rec.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let recordist = rec
+        .get("rec")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Xeno-canto contributor");
+    let sound_type = rec
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    BioacousticsResult {
+        taxon_name: taxon_name.to_string(),
+        found: raw_file.is_some(),
+        audio_url: raw_file,
+        attribution: Some(format!("XC{id} · {recordist}")),
+        sound_type,
+        requires_api_key: false,
+        cached: false,
+        note: None,
+    }
+}
+
+#[tauri::command]
+pub async fn get_taxon_bioacoustics(
+    app: AppHandle,
+    taxon_name: String,
+    api_key: Option<String>,
+) -> Result<BioacousticsResult, String> {
+    let clean = taxon_name.trim().to_string();
+    if clean.is_empty() {
+        return Err("Taxon name cannot be empty".to_string());
+    }
+    let udb = db_path(&app)?;
+
+    if let Ok(Some(cached)) = cache_get_field_media(&udb, &clean) {
+        if cached.audio_url.is_some() {
+            return Ok(BioacousticsResult {
+                taxon_name: clean,
+                found: true,
+                audio_url: cached.audio_url,
+                attribution: cached.audio_attribution,
+                sound_type: cached.audio_type,
+                requires_api_key: false,
+                cached: true,
+                note: None,
+            });
+        }
+    }
+
+    let key = api_key.unwrap_or_default().trim().to_string();
+    if key.is_empty() {
+        return Ok(BioacousticsResult {
+            taxon_name: clean,
+            found: false,
+            audio_url: None,
+            attribution: None,
+            sound_type: None,
+            requires_api_key: true,
+            cached: false,
+            note: Some(
+                "Add a free Xeno-canto v3 API key in Settings to stream field bioacoustics."
+                    .to_string(),
+            ),
+        });
+    }
+
+    let client = http_client();
+    let url = build_xeno_canto_v3_url(&clean, &key);
+    let resp = match client.get(&url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            return Ok(BioacousticsResult {
+                taxon_name: clean,
+                found: false,
+                audio_url: None,
+                attribution: None,
+                sound_type: None,
+                requires_api_key: r.status().as_u16() == 401 || r.status().as_u16() == 403,
+                cached: false,
+                note: Some(format!("Xeno-canto API HTTP {}", r.status())),
+            });
+        }
+        Err(_) => {
+            return Ok(BioacousticsResult {
+                taxon_name: clean,
+                found: false,
+                audio_url: None,
+                attribution: None,
+                sound_type: None,
+                requires_api_key: false,
+                cached: false,
+                note: Some("Offline or unable to reach Xeno-canto v3.".to_string()),
+            });
+        }
+    };
+
+    let Ok(body) = resp.json::<Value>().await else {
+        return Ok(BioacousticsResult {
+            taxon_name: clean,
+            found: false,
+            audio_url: None,
+            attribution: None,
+            sound_type: None,
+            requires_api_key: false,
+            cached: false,
+            note: Some("Invalid JSON from Xeno-canto v3.".to_string()),
+        });
+    };
+
+    let parsed = parse_xeno_canto_v3_response(&body, &clean);
+    if parsed.found {
+        let _ = cache_put_field_media(
+            &udb,
+            &FieldMediaCached {
+                taxon_name: clean.clone(),
+                photo_url: None,
+                photo_attribution: None,
+                inat_taxon_id: None,
+                observation_count: None,
+                common_name: None,
+                audio_url: parsed.audio_url.clone(),
+                audio_attribution: parsed.attribution.clone(),
+                audio_type: parsed.sound_type.clone(),
+            },
+        );
+    }
+    Ok(parsed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -794,5 +1304,53 @@ mod tests {
     fn percent_encode_encodes_spaces_and_symbols() {
         assert_eq!(percent_encode("Homo sapiens"), "Homo%20sapiens");
         assert_eq!(percent_encode("E. coli"), "E.%20coli");
+    }
+
+    #[test]
+    fn inaturalist_response_parsing() {
+        let sample = json!({
+            "results": [{
+                "id": 42069,
+                "observations_count": 98765,
+                "preferred_common_name": "Gray Wolf",
+                "default_photo": {
+                    "medium_url": "https://inaturalist-open-data.s3.amazonaws.com/wolf.jpg",
+                    "attribution": "(c) Photographer, CC-BY"
+                }
+            }]
+        });
+        let parsed = parse_inaturalist_response(&sample, "Canis lupus");
+        assert_eq!(parsed.inat_taxon_id, Some(42069));
+        assert_eq!(parsed.observation_count, Some(98765));
+        assert_eq!(parsed.common_name.as_deref(), Some("Gray Wolf"));
+        assert_eq!(
+            parsed.photo_url.as_deref(),
+            Some("https://inaturalist-open-data.s3.amazonaws.com/wolf.jpg")
+        );
+    }
+
+    #[test]
+    fn xeno_canto_v3_url_formatting_and_response_parsing() {
+        let url = build_xeno_canto_v3_url("Corvus corax", "xc-demo-123");
+        assert!(url.starts_with("https://xeno-canto.org/api/3/recordings?query="));
+        assert!(url.contains("Corvus%20corax"));
+        assert!(url.ends_with("&key=xc-demo-123"));
+
+        let sample = json!({
+            "recordings": [{
+                "id": "998877",
+                "rec": "Jane Biologist",
+                "type": "call",
+                "file": "//xeno-canto.org/sounds/uploaded/ABC/raven.mp3"
+            }]
+        });
+        let parsed = parse_xeno_canto_v3_response(&sample, "Corvus corax");
+        assert!(parsed.found);
+        assert_eq!(
+            parsed.audio_url.as_deref(),
+            Some("https://xeno-canto.org/sounds/uploaded/ABC/raven.mp3")
+        );
+        assert_eq!(parsed.attribution.as_deref(), Some("XC998877 · Jane Biologist"));
+        assert_eq!(parsed.sound_type.as_deref(), Some("call"));
     }
 }

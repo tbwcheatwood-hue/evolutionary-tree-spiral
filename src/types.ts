@@ -9,7 +9,12 @@ export type RankName =
   | "Genus"
   | "Species";
 
-export type LayoutMode = "spiral" | "cladogram" | "chronogram" | "sunburst";
+export type LayoutMode =
+  | "spiral"
+  | "cladogram"
+  | "chronogram"
+  | "sunburst"
+  | "helix3d";
 
 export type IucnCode =
   | "LC"
@@ -125,6 +130,9 @@ export interface AppConfig {
   deep_profile_id: string;
   tts: TtsConfig;
   active_pack_id?: string;
+  xeno_canto_api_key?: string;
+  mcp_enabled?: boolean;
+  mcp_port?: number;
 }
 
 export interface HealthCheckResult {
@@ -444,4 +452,86 @@ export interface LocateTaxonResult {
   x: number;
   y: number;
   radius: number;
+}
+
+export type ReticulateMechanism = "endosymbiosis" | "hybridization" | "hgt";
+
+export interface ReticulateEvent {
+  id: string;
+  mechanism: ReticulateMechanism;
+  title: string;
+  donorName: string;
+  recipientName: string;
+  mya: number;
+  summary: string;
+  evidence: string;
+}
+
+export interface SpecimenResult {
+  found: boolean;
+  taxon_name: string;
+  format: string;
+  title: string;
+  attribution: string;
+  source_url: string;
+  file_path: string;
+  data_base64: string | null;
+  cached: boolean;
+  error: string | null;
+}
+
+export interface FieldMediaResult {
+  taxon_name: string;
+  photo_url: string | null;
+  photo_attribution: string | null;
+  inat_taxon_id: number | null;
+  observation_count: number | null;
+  common_name: string | null;
+  cached: boolean;
+}
+
+export interface BioacousticsResult {
+  taxon_name: string;
+  found: boolean;
+  audio_url: string | null;
+  attribution: string | null;
+  sound_type: string | null;
+  requires_api_key: boolean;
+  cached: boolean;
+  note: string | null;
+}
+
+export interface ChallengeScore {
+  id: number;
+  mode: string;
+  score: number;
+  streak: number;
+  details_json: string;
+  played_at: number;
+}
+
+export interface McpStatus {
+  running: boolean;
+  port: number;
+  endpoint: string;
+  tool_calls: number;
+  client_config: string;
+  error: string | null;
+}
+
+export interface McpFlyToPayload {
+  taxon: string;
+  taxon_id: number | null;
+  layout: string | null;
+}
+
+export interface McpComparePayload {
+  taxon_a: string;
+  taxon_b: string;
+  taxon_a_id: number | null;
+  taxon_b_id: number | null;
+}
+
+export interface McpSetTimePayload {
+  mya: number;
 }

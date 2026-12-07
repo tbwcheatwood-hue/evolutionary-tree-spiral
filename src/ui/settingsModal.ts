@@ -1,4 +1,11 @@
-import { lmHealthCheck, saveConfig, ttsTestVoice } from "../services/tauriApi";
+import {
+  lmHealthCheck,
+  mcpStart,
+  mcpStatus,
+  mcpStop,
+  saveConfig,
+  ttsTestVoice,
+} from "../services/tauriApi";
 import type { AiProfile, AppConfig, LmConnectionState } from "../types";
 import type { PackManagerController } from "./packManager";
 import { showToast } from "./toast";
@@ -79,6 +86,22 @@ export class SettingsModalController {
     "settingsTtsTestBtn"
   ) as HTMLButtonElement;
 
+  // Living World Media + MCP Server controls
+  private xenoCantoKeyInput = document.getElementById(
+    "settingsXenoCantoKeyInput"
+  ) as HTMLInputElement;
+  private mcpEnabledCheck = document.getElementById(
+    "settingsMcpEnabled"
+  ) as HTMLInputElement;
+  private mcpPortInput = document.getElementById(
+    "settingsMcpPortInput"
+  ) as HTMLInputElement;
+  private mcpStatusText = document.getElementById("settingsMcpStatusText")!;
+  private mcpCopyBtn = document.getElementById(
+    "settingsMcpCopyBtn"
+  ) as HTMLButtonElement;
+  private lastMcpClientConfig = "";
+
   private draftProfiles: AiProfile[] = [];
   private activeProfileIdx = 0;
   private packManager: PackManagerController | null = null;
@@ -124,6 +147,10 @@ export class SettingsModalController {
     return this.state;
   }
 
+  public getConfig(): AppConfig {
+    return this.state.config;
+  }
+
   public isOpen(): boolean {
     return !this.modal.classList.contains("hidden");
   }
@@ -148,6 +175,11 @@ export class SettingsModalController {
     this.ttsVoiceInput.value = this.state.config.tts.voice;
     this.ttsSpeedSlider.value = String(this.state.config.tts.speed);
     this.ttsSpeedVal.textContent = `${this.state.config.tts.speed.toFixed(2)}×`;
+
+    this.xenoCantoKeyInput.value = this.state.config.xeno_canto_api_key ?? "";
+    this.mcpEnabledCheck.checked = Boolean(this.state.config.mcp_enabled);
+    this.mcpPortInput.value = String(this.state.config.mcp_port ?? 8770);
+    void this.refreshMcpStatus();
 
     this.renderProfileTabs();
     this.loadActiveProfileToForm();
@@ -442,6 +474,27 @@ export class SettingsModalController {
       })();
     });
 
+    this.mcpEnabledCheck.addEventListener("change", () => {
+      void (async () => {
+        const port = Number(this.mcpPortInput.value) || 8770;
+        const st = this.mcpEnabledCheck.checked
+          ? await mcpStart(port)
+          : await mcpStop();
+        this.renderMcpStatus(st);
+      })();
+    });
+
+    this.mcpCopyBtn.addEventListener("click", () => {
+      if (!this.lastMcpClientConfig) {
+        showToast("No MCP config available yet", "info");
+        return;
+      }
+      void navigator.clipboard
+        .writeText(this.lastMcpClientConfig)
+        .then(() => showToast("Copied MCP client config to clipboard", "success"))
+        .catch(() => showToast("Clipboard copy failed", "error"));
+    });
+
     this.saveBtn.addEventListener("click", () => {
       void this.handleSave();
     });
@@ -464,10 +517,20 @@ export class SettingsModalController {
         speed: Number(this.ttsSpeedSlider.value),
       },
       active_pack_id: this.state.config.active_pack_id || "core",
+      xeno_canto_api_key: this.xenoCantoKeyInput.value.trim(),
+      mcp_enabled: this.mcpEnabledCheck.checked,
+      mcp_port: Math.max(1024, Math.min(65535, Number(this.mcpPortInput.value) || 8770)),
     };
 
     try {
       this.state.config = await saveConfig(nextConfig);
+      if (nextConfig.mcp_enabled) {
+        const st = await mcpStart(nextConfig.mcp_port);
+        this.renderMcpStatus(st);
+      } else {
+        const st = await mcpStop();
+        this.renderMcpStatus(st);
+      }
     } catch (err) {
       showToast(`Failed to save settings: ${String(err)}`, "error");
       return;
@@ -475,6 +538,36 @@ export class SettingsModalController {
 
     await this.checkConnection();
     this.close();
-    showToast("AI Router & TTS settings saved", "success");
+    showToast("Settings saved", "success");
+  }
+
+  private async refreshMcpStatus(): Promise<void> {
+    try {
+      const st = await mcpStatus();
+      this.renderMcpStatus(st);
+    } catch {
+      this.mcpStatusText.textContent = "MCP Status: Unavailable";
+    }
+  }
+
+  private renderMcpStatus(st: {
+    running: boolean;
+    port: number;
+    endpoint: string;
+    tool_calls: number;
+    client_config: string;
+    error: string | null;
+  }): void {
+    this.lastMcpClientConfig = st.client_config || "";
+    if (st.error) {
+      this.mcpStatusText.textContent = `MCP Error: ${st.error}`;
+      this.mcpStatusText.className = "settings-status err";
+    } else if (st.running) {
+      this.mcpStatusText.textContent = `MCP Active at ${st.endpoint} (${st.tool_calls} tool calls)`;
+      this.mcpStatusText.className = "settings-status ok";
+    } else {
+      this.mcpStatusText.textContent = `MCP Stopped (port ${st.port})`;
+      this.mcpStatusText.className = "settings-status";
+    }
   }
 }
