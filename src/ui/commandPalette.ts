@@ -1,0 +1,228 @@
+import { DEEP_TIME_TOURS } from "../data/species";
+import type { LayoutMode, TaxonNode } from "../types";
+
+export interface PaletteAction {
+  id: string;
+  label: string;
+  category: string;
+  run: () => void;
+}
+
+export interface CommandPaletteDeps {
+  getAllNodes: () => TaxonNode[];
+  onJumpToNode: (node: TaxonNode) => void;
+  onCompareNodes: (a: TaxonNode, b: TaxonNode) => void;
+  onSwitchLayout: (mode: LayoutMode) => void;
+  onToggleOverlay: (key: "iucn" | "paleo" | "sandbox" | "extinct" | "traits") => void;
+  onLaunchTour: (tourId: string) => void;
+  onOpenImportExport: () => void;
+  onOpenSettings: () => void;
+  onCreateWorkspace: (name: string) => void;
+}
+
+function fuzzyScore(text: string, query: string): number {
+  const t = text.toLowerCase();
+  const q = query.toLowerCase().trim();
+  if (!q) return 1;
+  if (t.startsWith(q)) return 100;
+  if (t.includes(q)) return 60;
+  let qi = 0;
+  for (let i = 0; i < t.length && qi < q.length; i++) {
+    if (t[i] === q[qi]) qi++;
+  }
+  return qi === q.length ? 25 : 0;
+}
+
+export class CommandPaletteController {
+  private modal = document.getElementById("commandPaletteModal")!;
+  private input = document.getElementById("paletteInput") as HTMLInputElement;
+  private list = document.getElementById("paletteList")!;
+  private activeIndex = 0;
+  private currentItems: PaletteAction[] = [];
+
+  constructor(private deps: CommandPaletteDeps) {
+    this.bindEvents();
+  }
+
+  public isOpen(): boolean {
+    return !this.modal.classList.contains("hidden");
+  }
+
+  public open(): void {
+    this.modal.classList.remove("hidden");
+    this.input.value = "";
+    this.render("");
+    this.input.focus();
+  }
+
+  public close(): void {
+    this.modal.classList.add("hidden");
+  }
+
+  private buildActions(query: string): PaletteAction[] {
+    const q = query.trim();
+    const actions: PaletteAction[] = [];
+    const nodes = this.deps.getAllNodes();
+
+    // Dynamic "compare A B" command
+    const cmpMatch = q.match(/^compare\s+(\S+)\s+(.+)$/i);
+    if (cmpMatch) {
+      const aTerm = cmpMatch[1].toLowerCase();
+      const bTerm = cmpMatch[2].toLowerCase();
+      const nodeA = nodes.find(
+        (n) =>
+          n.name.toLowerCase().includes(aTerm) ||
+          n.common.toLowerCase().includes(aTerm)
+      );
+      const nodeB = nodes.find(
+        (n) =>
+          n.name.toLowerCase().includes(bTerm) ||
+          n.common.toLowerCase().includes(bTerm)
+      );
+      if (nodeA && nodeB) {
+        actions.push({
+          id: "dyn-compare",
+          label: `Compare ${nodeA.name} vs ${nodeB.name}`,
+          category: "Compare",
+          run: () => this.deps.onCompareNodes(nodeA, nodeB),
+        });
+      }
+    }
+
+    // Dynamic "workspace <name>" create command
+    const wsMatch = q.match(/^workspace\s+(.+)$/i);
+    if (wsMatch && wsMatch[1].trim().length >= 2) {
+      const wsName = wsMatch[1].trim();
+      actions.push({
+        id: "dyn-ws",
+        label: `Create workspace "${wsName}"`,
+        category: "Workspace",
+        run: () => this.deps.onCreateWorkspace(wsName),
+      });
+    }
+
+    const staticActions: PaletteAction[] = [
+      { id: "layout-spiral", label: "Layout: Logarithmic Spiral", category: "Layout", run: () => this.deps.onSwitchLayout("spiral") },
+      { id: "layout-cladogram", label: "Layout: Radial Cladogram", category: "Layout", run: () => this.deps.onSwitchLayout("cladogram") },
+      { id: "layout-chronogram", label: "Layout: Linear Chronogram", category: "Layout", run: () => this.deps.onSwitchLayout("chronogram") },
+      { id: "layout-sunburst", label: "Layout: Sunburst / Icicle", category: "Layout", run: () => this.deps.onSwitchLayout("sunburst") },
+      { id: "tog-iucn", label: "Toggle IUCN Conservation Overlay", category: "Overlay", run: () => this.deps.onToggleOverlay("iucn") },
+      { id: "tog-paleo", label: "Toggle Paleo-Map Drawer", category: "Overlay", run: () => this.deps.onToggleOverlay("paleo") },
+      { id: "tog-sandbox", label: "Toggle What-If Extinction Sandbox", category: "Overlay", run: () => this.deps.onToggleOverlay("sandbox") },
+      { id: "tog-extinct", label: "Toggle Extinct Branches", category: "Overlay", run: () => this.deps.onToggleOverlay("extinct") },
+      { id: "tog-traits", label: "Toggle Synapomorphy Trait Badges", category: "Overlay", run: () => this.deps.onToggleOverlay("traits") },
+      { id: "imp-exp", label: "Import Newick / JSON or Export SVG / PNG", category: "Data", run: () => this.deps.onOpenImportExport() },
+      { id: "settings", label: "Open AI Router & TTS Settings", category: "Settings", run: () => this.deps.onOpenSettings() },
+      ...DEEP_TIME_TOURS.map((t) => ({
+        id: `tour-${t.id}`,
+        label: `Tour: ${t.title}`,
+        category: "Tour",
+        run: () => this.deps.onLaunchTour(t.id),
+      })),
+    ];
+
+    for (const sa of staticActions) {
+      if (fuzzyScore(`${sa.category} ${sa.label}`, q) > 0) {
+        actions.push(sa);
+      }
+    }
+
+    const taxonMatches = nodes
+      .map((n) => ({
+        node: n,
+        score: Math.max(
+          fuzzyScore(n.name, q),
+          n.common ? fuzzyScore(n.common, q) : 0
+        ),
+      }))
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 12);
+
+    for (const m of taxonMatches) {
+      actions.push({
+        id: `taxon-${m.node.pathKey}`,
+        label: m.node.common
+          ? `${m.node.name} (${m.node.common})`
+          : m.node.name,
+        category: m.node.rank,
+        run: () => this.deps.onJumpToNode(m.node),
+      });
+    }
+
+    return actions.slice(0, 16);
+  }
+
+  private render(query: string): void {
+    this.currentItems = this.buildActions(query);
+    this.activeIndex = 0;
+    this.list.innerHTML = "";
+
+    if (this.currentItems.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "palette-empty";
+      empty.textContent = "No matching commands or taxa";
+      this.list.appendChild(empty);
+      return;
+    }
+
+    this.currentItems.forEach((item, idx) => {
+      const row = document.createElement("button");
+      row.className = "palette-item" + (idx === 0 ? " active" : "");
+
+      const lbl = document.createElement("span");
+      lbl.textContent = item.label;
+
+      const cat = document.createElement("span");
+      cat.className = "search-item-rank";
+      cat.textContent = item.category;
+
+      row.appendChild(lbl);
+      row.appendChild(cat);
+      row.onclick = () => {
+        this.close();
+        item.run();
+      };
+      this.list.appendChild(row);
+    });
+  }
+
+  private bindEvents(): void {
+    this.modal.addEventListener("click", (e) => {
+      if (e.target === this.modal) this.close();
+    });
+
+    this.input.addEventListener("input", () => this.render(this.input.value));
+
+    this.input.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        this.close();
+        return;
+      }
+      if (this.currentItems.length === 0) return;
+
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        this.activeIndex = (this.activeIndex + 1) % this.currentItems.length;
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        this.activeIndex =
+          (this.activeIndex - 1 + this.currentItems.length) %
+          this.currentItems.length;
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        const item = this.currentItems[this.activeIndex];
+        if (item) {
+          this.close();
+          item.run();
+        }
+        return;
+      }
+
+      Array.from(this.list.children).forEach((el, i) => {
+        el.classList.toggle("active", i === this.activeIndex);
+      });
+    });
+  }
+}

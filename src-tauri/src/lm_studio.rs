@@ -48,6 +48,16 @@ pub struct ExpandCladeResult {
     pub skipped_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SpeculativeTaxon {
+    pub name: String,
+    pub common: String,
+    pub parent_clade: String,
+    pub mya: f64,
+    pub fact: String,
+    pub adaptations: Vec<String>,
+}
+
 pub fn normalize_base_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -60,6 +70,13 @@ pub fn normalize_base_url(base_url: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+fn apply_auth(req: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest::RequestBuilder {
+    match api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(key) => req.bearer_auth(key),
+        None => req,
+    }
 }
 
 fn strip_think_blocks(input: &str) -> String {
@@ -156,6 +173,57 @@ pub fn extract_species_json(raw: &str) -> Result<Vec<SpeciesRecord>, String> {
     Err("Model response did not contain valid species JSON".to_string())
 }
 
+pub fn extract_sandbox_json(raw: &str) -> Result<Vec<SpeculativeTaxon>, String> {
+    let no_think = strip_think_blocks(raw);
+    let cleaned = strip_code_fences(&no_think);
+
+    let parse_val = |val: Value| -> Result<Vec<SpeculativeTaxon>, String> {
+        let items = match val {
+            Value::Array(arr) => arr,
+            Value::Object(mut obj) => obj
+                .remove("branches")
+                .or_else(|| obj.remove("taxa"))
+                .or_else(|| obj.remove("species"))
+                .and_then(|v| v.as_array().cloned())
+                .ok_or_else(|| "Expected array of speculative branches".to_string())?,
+            _ => return Err("Expected JSON array".to_string()),
+        };
+        let mut out = Vec::new();
+        for item in items {
+            if let Ok(t) = serde_json::from_value::<SpeculativeTaxon>(item) {
+                if !t.name.trim().is_empty() && !t.parent_clade.trim().is_empty() {
+                    out.push(t);
+                }
+            }
+        }
+        if out.is_empty() {
+            return Err("No valid speculative branches found in JSON".to_string());
+        }
+        Ok(out)
+    };
+
+    if let Ok(val) = serde_json::from_str::<Value>(&cleaned) {
+        if let Ok(res) = parse_val(val) {
+            return Ok(res);
+        }
+    }
+    if let (Some(s), Some(e)) = (cleaned.find('['), cleaned.rfind(']')) {
+        if e > s {
+            if let Ok(val) = serde_json::from_str::<Value>(&cleaned[s..=e]) {
+                return parse_val(val);
+            }
+        }
+    }
+    if let (Some(s), Some(e)) = (cleaned.find('{'), cleaned.rfind('}')) {
+        if e > s {
+            if let Ok(val) = serde_json::from_str::<Value>(&cleaned[s..=e]) {
+                return parse_val(val);
+            }
+        }
+    }
+    Err("Failed to parse speculative evolution JSON".to_string())
+}
+
 fn new_request_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -165,7 +233,7 @@ fn new_request_id() -> String {
 }
 
 #[tauri::command]
-pub async fn lm_health_check(base_url: String) -> HealthCheckResult {
+pub async fn lm_health_check(base_url: String, api_key: Option<String>) -> HealthCheckResult {
     let base = normalize_base_url(&base_url);
     let endpoint = format!("{base}/models");
 
@@ -184,7 +252,8 @@ pub async fn lm_health_check(base_url: String) -> HealthCheckResult {
         }
     };
 
-    let resp = match client.get(&endpoint).send().await {
+    let req = apply_auth(client.get(&endpoint), api_key.as_deref());
+    let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
             return HealthCheckResult {
@@ -228,7 +297,7 @@ pub async fn lm_health_check(base_url: String) -> HealthCheckResult {
         Err(e) => HealthCheckResult {
             connected: false,
             models: Vec::new(),
-            error: Some(format!("Invalid JSON from LM Studio: {e}")),
+            error: Some(format!("Invalid JSON from endpoint: {e}")),
             endpoint,
         },
     }
@@ -238,6 +307,7 @@ pub async fn lm_health_check(base_url: String) -> HealthCheckResult {
 pub async fn lm_chat_stream(
     window: Window,
     base_url: String,
+    api_key: Option<String>,
     model: String,
     messages: Vec<ChatMessage>,
     temperature: f32,
@@ -248,7 +318,7 @@ pub async fn lm_chat_stream(
     let endpoint = format!("{base}/chat/completions");
 
     if model.trim().is_empty() {
-        let msg = "No LM Studio model selected. Open Settings to choose a loaded model.".to_string();
+        let msg = "No AI model selected. Open Settings to choose a loaded model.".to_string();
         let _ = window.emit(
             "lm-error",
             StreamErrorPayload {
@@ -272,10 +342,11 @@ pub async fn lm_chat_stream(
         "stream": true
     });
 
-    let response = match client.post(&endpoint).json(&payload).send().await {
+    let req = apply_auth(client.post(&endpoint), api_key.as_deref()).json(&payload);
+    let response = match req.send().await {
         Ok(r) => r,
         Err(e) => {
-            let msg = format!("Failed to reach LM Studio at {endpoint}: {e}");
+            let msg = format!("Failed to reach endpoint at {endpoint}: {e}");
             let _ = window.emit(
                 "lm-error",
                 StreamErrorPayload {
@@ -290,7 +361,7 @@ pub async fn lm_chat_stream(
     if !response.status().is_success() {
         let status = response.status();
         let err_body = response.text().await.unwrap_or_default();
-        let msg = format!("LM Studio returned HTTP {status}: {err_body}");
+        let msg = format!("AI endpoint returned HTTP {status}: {err_body}");
         let _ = window.emit(
             "lm-error",
             StreamErrorPayload {
@@ -382,6 +453,7 @@ pub async fn lm_chat_stream(
 pub async fn lm_expand_clade(
     app: AppHandle,
     base_url: String,
+    api_key: Option<String>,
     model: String,
     lineage: Vec<LineageRank>,
     existing_children: Vec<String>,
@@ -389,7 +461,7 @@ pub async fn lm_expand_clade(
     temperature: Option<f32>,
 ) -> Result<ExpandCladeResult, String> {
     if model.trim().is_empty() {
-        return Err("No LM Studio model selected. Open Settings to select one.".to_string());
+        return Err("No AI model selected. Open Settings to select one.".to_string());
     }
 
     let base = normalize_base_url(&base_url);
@@ -442,23 +514,22 @@ pub async fn lm_expand_clade(
         "stream": false
     });
 
-    let response = client
-        .post(&endpoint)
+    let response = apply_auth(client.post(&endpoint), api_key.as_deref())
         .json(&payload)
         .send()
         .await
-        .map_err(|e| format!("Failed to reach LM Studio at {endpoint}: {e}"))?;
+        .map_err(|e| format!("Failed to reach endpoint at {endpoint}: {e}"))?;
 
     if !response.status().is_success() {
         let status = response.status();
         let err_body = response.text().await.unwrap_or_default();
-        return Err(format!("LM Studio returned HTTP {status}: {err_body}"));
+        return Err(format!("AI endpoint returned HTTP {status}: {err_body}"));
     }
 
     let body = response
         .json::<Value>()
         .await
-        .map_err(|e| format!("Invalid JSON response from LM Studio: {e}"))?;
+        .map_err(|e| format!("Invalid JSON response: {e}"))?;
 
     let content = body
         .get("choices")
@@ -466,7 +537,7 @@ pub async fn lm_expand_clade(
         .and_then(|c0| c0.get("message"))
         .and_then(|m| m.get("content"))
         .and_then(|s| s.as_str())
-        .ok_or_else(|| "LM Studio response missing choices[0].message.content".to_string())?;
+        .ok_or_else(|| "Response missing choices[0].message.content".to_string())?;
 
     let parsed = extract_species_json(content)?;
     let raw_count = parsed.len();
@@ -497,6 +568,75 @@ pub async fn lm_expand_clade(
         raw_count,
         skipped_count,
     })
+}
+
+#[tauri::command]
+pub async fn lm_simulate_sandbox(
+    base_url: String,
+    api_key: Option<String>,
+    model: String,
+    temperature: Option<f32>,
+    event_summary: String,
+    pruned_clades: Vec<String>,
+    surviving_sisters: Vec<String>,
+) -> Result<Vec<SpeculativeTaxon>, String> {
+    if model.trim().is_empty() {
+        return Err("No AI model selected for Sandbox simulation.".to_string());
+    }
+
+    let base = normalize_base_url(&base_url);
+    let endpoint = format!("{base}/chat/completions");
+
+    let system_prompt = "You are a speculative evolutionary biologist modeling counterfactual macroevolution. Return ONLY a raw JSON array of 3 to 6 speculative descendant clades/species that radiate into ecological niches vacated after the given perturbation. Each object MUST contain exact keys: name (binomial or clade name), common, parent_clade (must match one of the surviving sister clades provided), mya (number 0..3800), fact (1-2 sentences on ecological niche), adaptations (array of 2-3 short trait strings).";
+
+    let user_prompt = format!(
+        "Counterfactual event: {event_summary}\nPruned/extinct clades: {}\nSurviving sister clades available as ancestors: {}\n\nGenerate 4 speculative descendant branches as raw JSON.",
+        if pruned_clades.is_empty() { "None".to_string() } else { pruned_clades.join(", ") },
+        if surviving_sisters.is_empty() { "Eukarya".to_string() } else { surviving_sisters.join(", ") }
+    );
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let payload = json!({
+        "model": model.trim(),
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ],
+        "temperature": temperature.unwrap_or(0.65).clamp(0.0, 1.5),
+        "stream": false
+    });
+
+    let response = apply_auth(client.post(&endpoint), api_key.as_deref())
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach endpoint at {endpoint}: {e}"))?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let err_body = response.text().await.unwrap_or_default();
+        return Err(format!("AI endpoint returned HTTP {status}: {err_body}"));
+    }
+
+    let body = response
+        .json::<Value>()
+        .await
+        .map_err(|e| format!("Invalid JSON response: {e}"))?;
+
+    let content = body
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c0| c0.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|s| s.as_str())
+        .ok_or_else(|| "Response missing choices[0].message.content".to_string())?;
+
+    extract_sandbox_json(content)
 }
 
 #[cfg(test)]
@@ -572,5 +712,24 @@ Hope this helps!"#;
         let res = extract_species_json(raw).unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].genus, "Boletus");
+    }
+
+    #[test]
+    fn extract_sandbox_json_parses_speculative_branches() {
+        let raw = r#"```json
+[
+  {
+    "name": "Avisaurus rex",
+    "common": "Crowned Terror Bird",
+    "parent_clade": "Aves",
+    "mya": 15.0,
+    "fact": "Apex cursorial avian predator radiating in vacated savanna niches.",
+    "adaptations": ["fused tarsometatarsus", "serrated tomia"]
+  }
+]
+```"#;
+        let branches = extract_sandbox_json(raw).unwrap();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].parent_clade, "Aves");
     }
 }

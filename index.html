@@ -1,27 +1,59 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Evolutionary Tree Spiral</title>
   </head>
   <body>
-    <canvas id="canvas"></canvas>
+    <!-- Dual-layer Canvas Stack: WebGL2 instanced geometry + 2D crisp labels & silhouettes -->
+    <canvas id="glCanvas" aria-label="Evolutionary Tree WebGL2 Renderer"></canvas>
+    <canvas id="overlayCanvas" aria-label="Evolutionary Tree Overlay"></canvas>
 
-    <div class="top-bar">
+    <!-- Top HUD Bar -->
+    <header class="top-bar">
       <div class="brand-card">
-        <div class="brand-title">
-          <span class="brand-dot"></span>
-          <span>Evolutionary Tree Spiral</span>
-          <span class="species-total-badge" id="speciesTotalBadge">54 species</span>
+        <div class="brand-row">
+          <div class="brand-title">
+            <span class="dot"></span>
+            <span>Evolutionary Tree Spiral</span>
+            <span class="badge" id="speciesTotalBadge">54 Species</span>
+          </div>
+          <div class="layout-switcher" id="layoutSwitcher" role="group" aria-label="Tree Layout">
+            <button type="button" class="layout-btn active" data-layout="spiral" title="Fractal Logarithmic Spiral">Spiral</button>
+            <button type="button" class="layout-btn" data-layout="cladogram" title="Rectangular Cladogram">Clado</button>
+            <button type="button" class="layout-btn" data-layout="chronogram" title="Time-Calibrated Chronogram">Chrono</button>
+            <button type="button" class="layout-btn" data-layout="sunburst" title="Radial Sunburst Ring">Sunburst</button>
+          </div>
         </div>
-        <div class="breadcrumbs" id="breadcrumbs"></div>
+        <nav class="breadcrumbs" id="breadcrumbs" aria-label="Taxonomic lineage"></nav>
+      </div>
+
+      <div class="top-center-toolbar">
+        <div class="hud-pill-group" aria-label="Workspaces">
+          <select id="workspaceSelect" class="hud-select" title="Active Workspace"></select>
+          <button id="workspaceSaveBtn" class="hud-btn" type="button" title="Save Workspace Snapshot">Save</button>
+          <button id="workspaceNewBtn" class="hud-btn" type="button" title="New Workspace">+WS</button>
+          <button id="workspaceRenameBtn" class="hud-btn" type="button" title="Rename Workspace">Ren</button>
+          <button id="workspaceDelBtn" class="hud-btn danger" type="button" title="Delete Workspace">Del</button>
+        </div>
+
+        <div class="hud-pill-group" aria-label="Overlays and Modes">
+          <button id="toggleIucnBtn" class="hud-btn" type="button" title="IUCN Conservation Overlay">IUCN Status</button>
+          <button id="togglePaleoBtn" class="hud-btn" type="button" title="Paleo-Map Fossil Drawer">Paleo-Map</button>
+          <button id="toggleSandboxBtn" class="hud-btn sandbox-toggle" type="button" title="What-If Extinction Sandbox">Sandbox</button>
+          <button id="toggleExtinctBtn" class="hud-btn active" type="button" title="Big Five Extinction Bands">Extinctions</button>
+          <button id="toggleTraitsBtn" class="hud-btn active" type="button" title="Synapomorphy Traits">Traits</button>
+          <button id="openToursBtn" class="hud-btn" type="button" title="Guided Deep Time Tours">Tours</button>
+          <button id="openImportExportBtn" class="hud-btn" type="button" title="Import Newick/JSON or Export SVG/PNG">I/O</button>
+          <button id="openPaletteBtn" class="hud-btn" type="button" title="Command Palette (Ctrl+K)">⌘K</button>
+        </div>
       </div>
 
       <div class="top-right">
-        <button id="lmStatusPill" class="lm-status-pill offline" title="Configure LM Studio">
-          <span class="lm-status-dot"></span>
-          <span class="lm-status-text" id="lmStatusText">LM Studio: Offline</span>
+        <button id="lmStatusPill" class="lm-status-pill checking" type="button" title="AI Router & TTS Settings">
+          <span class="status-dot"></span>
+          <span id="lmStatusText">AI Router: Checking...</span>
         </button>
 
         <div class="search-wrap">
@@ -29,162 +61,352 @@
             id="searchInput"
             class="search-input"
             type="text"
-            placeholder="Search species, genus, order, domain..."
+            placeholder="Search taxon (e.g. Homo sapiens, Mammalia)..."
             autocomplete="off"
           />
-          <div class="search-results" id="searchResults"></div>
+          <div id="searchResults" class="search-results hidden"></div>
         </div>
       </div>
+    </header>
+
+    <!-- Counterfactual Extinction Sandbox Banner -->
+    <div id="sandboxBanner" class="sandbox-banner hidden" role="region" aria-label="Counterfactual Extinction Sandbox">
+      <div class="sandbox-banner-head">
+        <span class="sandbox-badge">WHAT-IF EXTINCTION SANDBOX</span>
+        <span id="sandboxStatsText" class="sandbox-stats-text">0 pruned · 0% biodiversity loss</span>
+        <button id="sandboxResetBtn" class="hud-btn" type="button">Reset Sandbox</button>
+      </div>
+      <div id="sandboxExtinctionToggles" class="sandbox-ext-toggles"></div>
     </div>
 
-    <button id="reopenPanelBtn" class="icon-btn panel-reopen" title="Show Clade Info">i</button>
+    <!-- IUCN Conservation Heat-Map Legend -->
+    <div id="iucnLegend" class="iucn-legend hidden" aria-label="IUCN Red List Legend"></div>
 
-    <aside class="details-panel" id="detailsPanel">
-      <div class="details-header">
-        <div>
-          <div class="details-rank" id="detailRank">ROOT</div>
-          <div class="details-sci" id="detailSci">LUCA</div>
-          <div class="details-common" id="detailCommon">Last Universal Common Ancestor</div>
+    <!-- Details & Inspection Side Panel -->
+    <button id="reopenPanelBtn" class="reopen-btn" type="button" title="Show Taxon Details">Details ◀</button>
+    <aside id="detailsPanel" class="details-panel" aria-label="Taxon Details">
+      <div class="details-head">
+        <div class="details-badges">
+          <span id="detailRank" class="rank-badge">LUCA</span>
+          <span id="detailIucnBadge" class="iucn-badge hidden">LC</span>
         </div>
-        <button class="icon-btn" id="closePanelBtn" title="Hide Panel">&times;</button>
+        <div class="details-head-actions">
+          <button id="pinNodeBtn" class="mini-btn" type="button" title="Pin taxon to HUD">Pin</button>
+          <button id="pruneNodeBtn" class="mini-btn danger hidden" type="button" title="Prune or restore clade in Sandbox">Prune (Extinct)</button>
+          <button id="closePanelBtn" class="icon-close-btn" type="button" title="Collapse Panel">✕</button>
+        </div>
       </div>
-      <div class="details-body">
-        <div class="stat-row">
-          <div class="stat-box">
-            <div class="stat-label">Divergence</div>
-            <div class="stat-val" id="detailMya">~3,800 MYA</div>
-          </div>
-          <div class="stat-box">
-            <div class="stat-label">Species Count</div>
-            <div class="stat-val" id="detailCount">54</div>
+
+      <div class="details-hero">
+        <div id="detailSilhouette" class="silhouette-box" title="PhyloPic Taxon Silhouette"></div>
+        <div class="details-titles">
+          <h2 id="detailSci" class="detail-sci">LUCA</h2>
+          <p id="detailCommon" class="detail-common">Last Universal Common Ancestor</p>
+        </div>
+      </div>
+
+      <div class="metrics-row">
+        <div class="metric-box">
+          <span class="metric-label">Divergence</span>
+          <strong id="detailMya" class="metric-val">~3,800 MYA</strong>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">Species</span>
+          <strong id="detailCount" class="metric-val">54</strong>
+        </div>
+      </div>
+
+      <p id="detailFact" class="detail-fact"></p>
+      <div id="detailTraitBox" class="detail-trait-box hidden"></div>
+
+      <div class="children-section">
+        <div id="childrenTitle" class="section-label">Domain Branches</div>
+        <div id="childrenList" class="children-list"></div>
+      </div>
+
+      <!-- Detail Tabs: AI / Molecular / Field Notes -->
+      <div class="detail-tabs" role="tablist">
+        <button type="button" class="detail-tab-btn active" data-tab="ai">AI Co-Pilot</button>
+        <button type="button" class="detail-tab-btn" data-tab="molecular">Molecular</button>
+        <button type="button" class="detail-tab-btn" data-tab="notes">Field Notes</button>
+      </div>
+
+      <!-- AI Tab -->
+      <section id="aiSection" class="tab-section">
+        <div class="ai-header-row">
+          <span class="section-label">AI Evolutionary Assistant</span>
+          <span id="aiConnBadge" class="ai-conn-badge offline">Offline</span>
+        </div>
+
+        <div class="ai-actions-grid">
+          <button id="aiDeepDiveBtn" class="ai-btn" type="button">Deep Dive</button>
+          <button id="aiCompareBtn" class="ai-btn" type="button">Compare...</button>
+          <button id="aiExpandBtn" class="ai-btn accent" type="button">Expand Clade</button>
+          <button id="aiSimulateSandboxBtn" class="ai-btn speculative hidden" type="button">Simulate Alternate Evolution</button>
+        </div>
+
+        <div id="aiOfflineBanner" class="ai-offline-banner hidden">
+          <span>No AI endpoint online. Start LM Studio/Ollama or configure remote profile.</span>
+          <div class="ai-offline-btns">
+            <button id="aiRetryConnBtn" class="mini-btn" type="button">Retry</button>
+            <button id="aiOpenSettingsBtn" class="mini-btn" type="button">Settings</button>
           </div>
         </div>
-        <div class="fact-box" id="detailFact"></div>
+
+        <div id="comparePicker" class="compare-picker hidden">
+          <div class="compare-picker-head">
+            <span>Compare <strong id="compareSourceName"></strong> with:</span>
+            <button id="compareCancelBtn" class="mini-btn" type="button">Cancel</button>
+          </div>
+          <input id="compareSearchInput" class="mini-input" type="text" placeholder="Type target taxon..." />
+          <div id="compareSuggestions" class="compare-suggestions"></div>
+        </div>
+
+        <div id="mrcaCard" class="mrca-card hidden"></div>
+
+        <div id="aiOutputWrap" class="ai-output-wrap hidden">
+          <div class="ai-output-head">
+            <span id="aiOutputLabel">AI Output</span>
+            <button id="aiClearOutputBtn" class="mini-btn" type="button">Clear</button>
+          </div>
+          <div id="aiOutput" class="ai-output"></div>
+        </div>
+      </section>
+
+      <!-- Molecular Alignment Tab -->
+      <section id="molecularSection" class="tab-section hidden">
+        <div class="mol-controls">
+          <select id="molMarkerSelect" class="hud-select" aria-label="Molecular Marker">
+            <option value="Cytochrome c">Cytochrome c</option>
+            <option value="COI">COI (mtDNA)</option>
+            <option value="18S rRNA">18S rRNA</option>
+          </select>
+          <button id="molCompareBtn" class="ai-btn" type="button">Align</button>
+          <button id="molFastaBtn" class="ai-btn" type="button">FASTA</button>
+        </div>
+        <div id="molStats" class="mol-stats">Select a marker and target taxon to align.</div>
+        <div id="molRibbon" class="mol-ribbon"></div>
+      </section>
+
+      <!-- Markdown Field Notes Tab -->
+      <section id="notesSection" class="tab-section hidden">
+        <textarea
+          id="fieldNoteInput"
+          class="notes-textarea"
+          rows="7"
+          placeholder="Write markdown field notes for this taxon in the current workspace..."
+        ></textarea>
+        <div class="notes-footer">
+          <span id="fieldNoteStatus" class="notes-status">Ready</span>
+          <button id="fieldNoteSaveBtn" class="ai-btn accent" type="button">Save Note</button>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Paleo-Map Drawer (PBDB Fossil Occurrences + Plate Reconstructions) -->
+    <aside id="paleoDrawer" class="paleo-drawer hidden" aria-label="Paleo-Map Fossil Occurrences">
+      <div class="paleo-head">
         <div>
-          <div class="children-title" id="childrenTitle">Descendant Clades</div>
-          <div class="children-list" id="childrenList"></div>
+          <div class="paleo-title">PBDB Paleomap &amp; Fossils</div>
+          <div id="paleoEpochLabel" class="paleo-epoch">Present Day (0 MYA)</div>
         </div>
+        <button id="paleoCloseBtn" class="icon-close-btn" type="button" title="Close Paleo-Map">✕</button>
+      </div>
+      <div class="paleo-canvas-wrap">
+        <canvas id="paleoCanvas" width="360" height="190"></canvas>
+        <div id="paleoTooltip" class="paleo-tooltip hidden"></div>
+      </div>
+      <div id="paleoCountLabel" class="paleo-count">Select a taxon to load fossil occurrences.</div>
+    </aside>
 
-        <section class="ai-section" id="aiSection">
-          <div class="ai-section-header">
-            <span class="ai-section-title">LM Studio Evolutionary Insights</span>
-            <span class="ai-conn-badge offline" id="aiConnBadge">Offline</span>
-          </div>
-
-          <div class="ai-actions">
-            <button class="ai-btn" id="aiDeepDiveBtn" title="Stream evolutionary breakdown of selected clade">
-              Deep Dive
-            </button>
-            <button class="ai-btn" id="aiCompareBtn" title="Compare with another clade via MRCA">
-              Compare Clades
-            </button>
-            <button class="ai-btn ai-btn-lime" id="aiExpandBtn" title="Generate and persist 3-5 descendant species">
-              Expand Branch
-            </button>
-          </div>
-
-          <div class="ai-offline-banner hidden" id="aiOfflineBanner">
-            <span>LM Studio is offline. Spiral explorer works offline; start LM Studio or check endpoint to unlock AI actions.</span>
-            <div class="ai-offline-actions">
-              <button class="mini-btn" id="aiRetryConnBtn">Retry</button>
-              <button class="mini-btn" id="aiOpenSettingsBtn">Settings</button>
-            </div>
-          </div>
-
-          <div class="compare-picker hidden" id="comparePicker">
-            <div class="compare-picker-header">
-              <span>Compare <strong id="compareSourceName">LUCA</strong> with:</span>
-              <button class="mini-btn" id="compareCancelBtn">Close</button>
-            </div>
-            <input
-              id="compareSearchInput"
-              class="compare-search-input"
-              type="text"
-              placeholder="Type clade or species name..."
-              autocomplete="off"
-            />
-            <div class="compare-suggestions" id="compareSuggestions"></div>
-            <div class="mrca-card hidden" id="mrcaCard"></div>
-          </div>
-
-          <div class="ai-output-wrap hidden" id="aiOutputWrap">
-            <div class="ai-output-header">
-              <span class="ai-output-label" id="aiOutputLabel">Deep Dive</span>
-              <button class="mini-btn" id="aiClearOutputBtn">Clear</button>
-            </div>
-            <div class="ai-output" id="aiOutput"></div>
-          </div>
-        </section>
+    <!-- Guided Deep Time Tours Card -->
+    <aside id="tourCard" class="tour-card hidden" aria-label="Deep Time Tour">
+      <div class="tour-head">
+        <div>
+          <div id="tourTitle" class="tour-title">Deep Time Tour</div>
+          <div id="tourProgress" class="tour-progress">1 / 4</div>
+        </div>
+        <div class="tour-head-btns">
+          <button id="tourMuteBtn" class="mini-btn" type="button" title="Toggle Voice Narration">🔊</button>
+          <button id="tourCloseBtn" class="icon-close-btn" type="button" title="Exit Tour">✕</button>
+        </div>
+      </div>
+      <h4 id="tourStopTitle" class="tour-stop-title"></h4>
+      <p id="tourNarration" class="tour-narration"></p>
+      <div class="tour-nav">
+        <button id="tourPrevBtn" class="hud-btn" type="button">◀ Prev</button>
+        <button id="tourNextBtn" class="hud-btn active" type="button">Next ▶</button>
       </div>
     </aside>
 
-    <div class="legend-card" id="legendCard"></div>
+    <!-- Bottom HUD: Legend, Deep Time Scrubber, Zoom Controls -->
+    <div id="legendCard" class="legend-card" aria-label="Clade Quick-Jump Legend"></div>
 
-    <div class="controls-card">
-      <button class="icon-btn" id="zoomOutBtn" title="Zoom Out (-)">&minus;</button>
-      <div class="zoom-readout" id="zoomReadout">1.0&times;</div>
-      <button class="icon-btn" id="zoomInBtn" title="Zoom In (+)">+</button>
-      <button class="icon-btn" id="resetBtn" title="Reset to LUCA (Esc)">&#8962;</button>
+    <div id="timeScrubberBar" class="time-scrubber-bar" aria-label="Deep Time Scrubber">
+      <button id="timePlayBtn" class="hud-btn" type="button" title="Play Deep Time Animation">▶</button>
+      <div class="time-slider-wrap">
+        <div class="time-top-row">
+          <span class="time-label">Deep Time Horizon</span>
+          <span id="timeReadout" class="time-readout">Present (0 MYA)</span>
+        </div>
+        <input
+          id="timeScrubber"
+          class="time-slider"
+          type="range"
+          min="0"
+          max="3800"
+          value="3800"
+          step="1"
+        />
+        <div id="extinctionMarkers" class="extinction-markers"></div>
+      </div>
     </div>
 
-    <div class="modal-backdrop hidden" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
-      <div class="modal-card">
-        <div class="modal-header">
-          <div>
-            <div class="modal-eyebrow">Local AI Backend</div>
-            <h2 class="modal-title" id="settingsModalTitle">LM Studio Settings</h2>
-          </div>
-          <button class="icon-btn" id="settingsCloseBtn" title="Close (Esc)">&times;</button>
+    <div id="controls-card" class="controls-card" aria-label="Viewport Controls">
+      <button id="zoomOutBtn" class="ctrl-btn" type="button" title="Zoom Out (-)">−</button>
+      <span id="zoomReadout" class="zoom-readout">1.00×</span>
+      <button id="zoomInBtn" class="ctrl-btn" type="button" title="Zoom In (+)">+</button>
+      <button id="resetBtn" class="ctrl-btn reset" type="button" title="Reset View (Esc)">Reset</button>
+    </div>
+
+    <!-- Multi-Profile AI Router & TTS Settings Modal -->
+    <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="AI Router & TTS Settings">
+      <div class="modal-card wide-modal">
+        <div class="modal-head">
+          <h3>AI Router &amp; Voice Narration Settings</h3>
+          <button id="settingsCloseBtn" class="icon-close-btn" type="button">✕</button>
         </div>
+
         <div class="modal-body">
-          <label class="field">
-            <span class="field-label">Endpoint URL</span>
-            <div class="field-row">
-              <input
-                id="settingsUrlInput"
-                class="text-input"
-                type="text"
-                placeholder="http://localhost:1234/v1"
-                spellcheck="false"
-              />
-              <button class="action-btn" id="settingsRefreshBtn">Refresh Models</button>
+          <div class="settings-section-title">
+            <span>AI Endpoint Profiles</span>
+            <div class="inline-btns">
+              <button id="settingsAddProfileBtn" class="mini-btn" type="button">+ Add Profile</button>
+              <button id="settingsDelProfileBtn" class="mini-btn danger" type="button">Delete</button>
             </div>
-          </label>
+          </div>
+          <div id="settingsProfileList" class="profile-tabs"></div>
 
-          <label class="field">
-            <span class="field-label">Loaded Model</span>
-            <select id="settingsModelSelect" class="select-input">
-              <option value="">(No models loaded)</option>
-            </select>
-          </label>
+          <div class="form-grid">
+            <label>
+              Profile Name
+              <input id="settingsProfileNameInput" type="text" placeholder="LM Studio (Local)" />
+            </label>
+            <label>
+              Provider Type
+              <select id="settingsProviderSelect">
+                <option value="lm_studio">LM Studio</option>
+                <option value="ollama">Ollama (OpenAI compat)</option>
+                <option value="vllm">vLLM</option>
+                <option value="openai_compat">OpenAI-Compatible LAN/Cloud</option>
+              </select>
+            </label>
+            <label>
+              Base URL
+              <input id="settingsUrlInput" type="text" placeholder="http://localhost:1234/v1" />
+            </label>
+            <label>
+              API Key (optional)
+              <input id="settingsApiKeyInput" type="password" placeholder="Bearer token if required" />
+            </label>
+            <label>
+              Model
+              <div class="inline-input-row">
+                <select id="settingsModelSelect"></select>
+                <button id="settingsRefreshBtn" class="hud-btn" type="button">Test &amp; Refresh</button>
+              </div>
+            </label>
+            <label>
+              Temperature: <span id="settingsTempVal">0.35</span>
+              <input id="settingsTempSlider" type="range" min="0" max="1" step="0.05" value="0.35" />
+            </label>
+          </div>
+          <div id="settingsStatusText" class="settings-status">Idle</div>
 
-          <label class="field">
-            <div class="field-label-row">
-              <span class="field-label">Temperature</span>
-              <span class="mono-val" id="settingsTempVal">0.40</span>
-            </div>
-            <input
-              id="settingsTempSlider"
-              class="range-input"
-              type="range"
-              min="0"
-              max="1.5"
-              step="0.05"
-              value="0.4"
-            />
-          </label>
+          <div class="settings-divider"></div>
+          <div class="settings-section-title"><span>Task Routing (Fast vs Deep)</span></div>
+          <div class="form-grid two-col">
+            <label>
+              Fast Role (Quick Summaries / Compare)
+              <select id="settingsFastRoleSelect"></select>
+            </label>
+            <label>
+              Deep Role (Clade Expansion / Sandbox)
+              <select id="settingsDeepRoleSelect"></select>
+            </label>
+          </div>
 
-          <div class="settings-status" id="settingsStatusText">Checking connection...</div>
+          <div class="settings-divider"></div>
+          <div class="settings-section-title"><span>Local TTS Narration (Kokoro / OpenAI Speech)</span></div>
+          <div class="form-grid">
+            <label class="checkbox-row">
+              <input id="settingsTtsEnabled" type="checkbox" />
+              <span>Enable Voice Narration during Deep Time Tours</span>
+            </label>
+            <label>
+              TTS Endpoint URL
+              <input id="settingsTtsUrlInput" type="text" placeholder="http://localhost:8880/v1/audio/speech" />
+            </label>
+            <label>
+              Voice ID
+              <input id="settingsTtsVoiceInput" type="text" placeholder="af_heart" />
+            </label>
+            <label>
+              Speed: <span id="settingsTtsSpeedVal">1.00×</span>
+              <input id="settingsTtsSpeedSlider" type="range" min="0.5" max="1.6" step="0.05" value="1.0" />
+            </label>
+          </div>
+          <div class="tts-test-row">
+            <button id="settingsTtsTestBtn" class="hud-btn" type="button">Test Voice Output</button>
+          </div>
         </div>
-        <div class="modal-footer">
-          <button class="action-btn secondary" id="settingsCancelBtn">Cancel</button>
-          <button class="action-btn primary" id="settingsSaveBtn">Save Settings</button>
+
+        <div class="modal-foot">
+          <button id="settingsCancelBtn" class="hud-btn" type="button">Cancel</button>
+          <button id="settingsSaveBtn" class="hud-btn active" type="button">Save Settings</button>
         </div>
       </div>
     </div>
 
-    <div class="toast-container" id="toastContainer"></div>
+    <!-- Command Palette Modal (Ctrl+K / Cmd+K) -->
+    <div id="commandPaletteModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Command Palette">
+      <div class="palette-card">
+        <input
+          id="paletteInput"
+          class="palette-input"
+          type="text"
+          placeholder="Type taxon, layout, tour, 'compare Homo Pan', or 'workspace MyNotes'..."
+          autocomplete="off"
+        />
+        <div id="paletteList" class="palette-list"></div>
+      </div>
+    </div>
 
+    <!-- Import / Export Modal -->
+    <div id="importExportModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Import and Export">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3>Import / Export Phylogeny</h3>
+          <button id="ieCloseBtn" class="icon-close-btn" type="button">✕</button>
+        </div>
+        <div class="modal-body">
+          <textarea
+            id="ieInput"
+            class="notes-textarea"
+            rows="8"
+            placeholder="Paste Newick tree e.g. ((Homo_sapiens:6,Pan_troglodytes:6):87,Danio_rerio:430); or JSON array of SpeciesRecord objects..."
+          ></textarea>
+          <div class="ie-btn-grid">
+            <button id="ieImportNewickBtn" class="hud-btn active" type="button">Import Newick</button>
+            <button id="ieImportJsonBtn" class="hud-btn active" type="button">Import JSON</button>
+            <button id="ieExportSvgBtn" class="hud-btn" type="button">Export Vector SVG</button>
+            <button id="ieExportPngBtn" class="hud-btn" type="button">Export High-Res PNG</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="toastContainer" class="toast-container" aria-live="polite"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

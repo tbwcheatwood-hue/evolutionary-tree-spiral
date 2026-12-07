@@ -1,4 +1,11 @@
-import type { RankName, SpeciesRecord } from "../types";
+import type {
+  ExtinctionEvent,
+  IucnCode,
+  RankName,
+  SpeciesRecord,
+  SynapomorphyTrait,
+  TourDefinition,
+} from "../types";
 
 export const RANKS: RankName[] = [
   "Root",
@@ -40,6 +47,219 @@ export const CLADE_NOTES: Record<string, string> = {
   Protista:
     "Diverse paraphyletic assemblage of mostly unicellular (and some giant colonial/algal) eukaryotes outside Animals, Plants, and Fungi.",
 };
+
+export const IUCN_COLORS: Record<IucnCode, string> = {
+  LC: "#22c55e",
+  NT: "#84cc16",
+  VU: "#eab308",
+  EN: "#f97316",
+  CR: "#ef4444",
+  EW: "#ec4899",
+  EX: "#9ca3af",
+  DD: "#64748b",
+  NE: "#94a3b8",
+};
+
+export const IUCN_LABELS: Record<IucnCode, string> = {
+  LC: "Least Concern",
+  NT: "Near Threatened",
+  VU: "Vulnerable",
+  EN: "Endangered",
+  CR: "Critically Endangered",
+  EW: "Extinct in Wild",
+  EX: "Extinct",
+  DD: "Data Deficient",
+  NE: "Not Evaluated",
+};
+
+export const BASELINE_IUCN: Record<string, IucnCode> = {
+  "Homo sapiens": "LC",
+  "Canis lupus": "LC",
+  "Panthera tigris": "EN",
+  "Loxodonta africana": "EN",
+  "Balaenoptera musculus": "EN",
+  "Ornithorhynchus anatinus": "NT",
+  "Corvus corax": "LC",
+  "Falco peregrinus": "LC",
+  "Chelonia mydas": "VU",
+  "Crocodylus porosus": "LC",
+  "Ambystoma mexicanum": "CR",
+  "Danio rerio": "LC",
+  "Latimeria chalumnae": "CR",
+  "Carcharodon carcharias": "VU",
+  "Asterias rubens": "LC",
+  "Odontodactylus scyllarus": "DD",
+  "Danaus plexippus": "VU",
+  "Apis mellifera": "DD",
+  "Hypsibius exemplaris": "LC",
+  "Octopus vulgaris": "LC",
+  "Turritopsis dohrnii": "DD",
+  "Haliclona oculata": "LC",
+  "Vanilla planifolia": "EN",
+  "Oryza sativa": "LC",
+  "Helianthus annuus": "LC",
+  "Dionaea muscipula": "VU",
+  "Quercus alba": "LC",
+  "Pinus longaeva": "LC",
+  "Sequoia sempervirens": "EN",
+  "Ginkgo biloba": "EN",
+  "Adiantum capillus-veneris": "LC",
+  "Physcomitrium patens": "LC",
+};
+
+export const BIG_FIVE_EXTINCTIONS: ExtinctionEvent[] = [
+  {
+    id: "ordovician",
+    name: "End-Ordovician",
+    mya: 444,
+    lossPct: 85,
+    color: "#38bdf8",
+    summary: "Glaciation & sea-level drop eliminated ~85% of marine species.",
+  },
+  {
+    id: "devonian",
+    name: "Late Devonian",
+    mya: 372,
+    lossPct: 75,
+    color: "#22d3ee",
+    summary: "Oceanic anoxia devastated reef builders and armored fishes.",
+  },
+  {
+    id: "permian",
+    name: "Permian-Triassic",
+    mya: 252,
+    lossPct: 96,
+    color: "#ef4444",
+    summary: "The Great Dying: Siberian Traps volcanism wiped out ~96% of marine life.",
+  },
+  {
+    id: "triassic",
+    name: "End-Triassic",
+    mya: 201,
+    lossPct: 80,
+    color: "#f97316",
+    summary: "Central Atlantic volcanism cleared terrestrial niches for dinosaur dominance.",
+  },
+  {
+    id: "kpg",
+    name: "Cretaceous-Paleogene (K-Pg)",
+    mya: 66,
+    lossPct: 76,
+    color: "#f59e0b",
+    summary: "Chicxulub impact ended non-avian dinosaurs and opened mammal & avian radiations.",
+  },
+];
+
+export const SYNAPOMORPHY_TRAITS: SynapomorphyTrait[] = [
+  { taxon: "LUCA", mya: 3800, trait: "Genetic Code & ATP Synthase", summary: "Ribosomal translation and chemiosmotic proton gradients." },
+  { taxon: "Bacteria", mya: 3500, trait: "Peptidoglycan Cell Wall", summary: "Rigid murein sacculus and ester-linked membrane lipids." },
+  { taxon: "Archaea", mya: 3400, trait: "Ether-Linked Isoprenoid Lipids", summary: "Monolayer/bilayer archaeal membranes stable at extreme heat & acid." },
+  { taxon: "Eukarya", mya: 2100, trait: "Nucleus & Mitochondria", summary: "Endosymbiotic alphaproteobacterial powerhouse inside an Asgard host." },
+  { taxon: "Plantae", mya: 1500, trait: "Primary Plastids (Chloroplasts)", summary: "Cyanobacterial endosymbiosis enabling oxygenic land photosynthesis." },
+  { taxon: "Fungi", mya: 1000, trait: "Chitin Cell Walls & Hyphae", summary: "Absorptive external digestion and mycelial nutrient transport." },
+  { taxon: "Animalia", mya: 750, trait: "Collagen & Blastula Development", summary: "Multicellular extracellular matrix and specialized cell junctions." },
+  { taxon: "Chordata", mya: 530, trait: "Notochord & Dorsal Nerve Cord", summary: "Pharyngeal slits and post-anal tail supporting active swimming." },
+  { taxon: "Sarcopterygii", mya: 410, trait: "Lobed Muscular Fins", summary: "Monobasal fin skeleton homologous to tetrapod limbs." },
+  { taxon: "Mammalia", mya: 220, trait: "Mammary Glands, Hair & 3 Ear Ossicles", summary: "Endothermy and jaw-bone transformation into acute middle ear." },
+  { taxon: "Aves", mya: 150, trait: "Feathers & Pneumatic Skeleton", summary: "Asymmetric flight feathers and flow-through unidirectional lungs." },
+  { taxon: "Primates", mya: 65, trait: "Opposable Hallux & Forward Orbits", summary: "Stereoscopic depth vision and grasping hands." },
+];
+
+export const DEEP_TIME_TOURS: TourDefinition[] = [
+  {
+    id: "luca",
+    title: "Origins from LUCA to Complex Cells",
+    subtitle: "3.8 billion years from universal ancestry to eukaryogenesis",
+    stops: [
+      {
+        taxon: "LUCA",
+        title: "The Last Universal Common Ancestor",
+        mya: 3800,
+        narration: "Nearly 3.8 billion years ago, LUCA encoded proteins with the universal genetic code and harvested proton gradients across ancient membranes.",
+      },
+      {
+        taxon: "Anabaena azollae",
+        title: "Cyanobacteria & The Great Oxidation",
+        mya: 2400,
+        narration: "Oxygenic photosynthesis in cyanobacteria flooded Earth's oceans and skies with molecular oxygen, reshaping planetary chemistry forever.",
+      },
+      {
+        taxon: "Prometheoarchaeum syntrophicum",
+        title: "Asgard Archaea & Eukaryogenesis",
+        mya: 2100,
+        narration: "Asgard archaea extended tentacle-like protrusions to engulf ancestral bacteria, forging the symbiotic partnership that gave rise to all Eukarya.",
+      },
+      {
+        taxon: "Eukarya",
+        title: "The Nucleated Cell",
+        mya: 1850,
+        narration: "Armed with mitochondria and dynamic cytoskeletons, eukaryotes exploded into plants, fungi, protists, and animals.",
+      },
+    ],
+  },
+  {
+    id: "birds",
+    title: "Conquest of Land & Sky",
+    subtitle: "From lobe-finned fishes to dinosaurs and modern birds",
+    stops: [
+      {
+        taxon: "Latimeria chalumnae",
+        title: "Lobe-Finned Pioneers",
+        mya: 400,
+        narration: "Sarcopterygian fishes like the coelacanth preserve the sturdy, jointed fin bones that Devonian tetrapods adapted for walking on land.",
+      },
+      {
+        taxon: "Ambystoma mexicanum",
+        title: "Amphibian Water-to-Land Bridge",
+        mya: 350,
+        narration: "Early amphibians retained aquatic larval development while pioneering terrestrial respiration and limb locomotion.",
+      },
+      {
+        taxon: "Crocodylus porosus",
+        title: "Archosaur Heritage",
+        mya: 240,
+        narration: "Crocodilians and birds are the two living branches of Archosauria, sharing four-chambered hearts and nested parental care.",
+      },
+      {
+        taxon: "Falco peregrinus",
+        title: "Avian Flight Mastery",
+        mya: 66,
+        narration: "Surviving the K-Pg asteroid impact, avian theropods diversified into over ten thousand flying species, including the high-speed peregrine falcon.",
+      },
+    ],
+  },
+  {
+    id: "minds",
+    title: "Convergent Evolution of Minds",
+    subtitle: "Independent origins of intelligence across 600 million years",
+    stops: [
+      {
+        taxon: "Animalia",
+        title: "The Bilaterian Ancestor",
+        mya: 650,
+        narration: "Before protostomes and deuterostomes split, early animals possessed only simple nerve nets and basic sensory photoreceptors.",
+      },
+      {
+        taxon: "Octopus vulgaris",
+        title: "Cephalopod Distributed Intelligence",
+        mya: 275,
+        narration: "Octopuses evolved camera eyes, tool use, and half a billion neurons independently, distributing two-thirds of their nervous system across eight arms.",
+      },
+      {
+        taxon: "Corvus corax",
+        title: "Corvid Forebrain Packing",
+        mya: 18,
+        narration: "Ravens pack dense neuron counts into compact avian pallia, solving multi-step puzzles and planning for future rewards.",
+      },
+      {
+        taxon: "Homo sapiens",
+        title: "Symbolic Language & Self-Reflection",
+        mya: 0.3,
+        narration: "With a neocortex expanded through primate evolution, modern humans map the very tree of life that produced all three minds.",
+      },
+    ],
+  },
+];
 
 type RawSpeciesTuple = [
   string,
@@ -126,6 +346,7 @@ export const BASELINE_SPECIES: SpeciesRecord[] = RAW_SPECIES.map(
     mya,
     fact,
     isCustom: false,
+    extinct: false,
   })
 );
 

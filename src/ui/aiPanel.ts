@@ -1,10 +1,15 @@
+import { BIG_FIVE_EXTINCTIONS } from "../data/species";
+import { computeSandboxStats, positionSpeculativeBranches } from "../engine/sandbox";
 import { findMrca, getLineage, getLineagePayload } from "../engine/tree";
 import {
   lmChatStream,
   lmExpandClade,
+  lmSimulateSandbox,
   subscribeLmStream,
 } from "../services/tauriApi";
+import { appState, setSpeculativeBranches } from "../state";
 import type {
+  AiProfile,
   LmConnectionState,
   SpeciesRecord,
   TaxonNode,
@@ -58,6 +63,26 @@ function formatSimpleMarkdown(raw: string): string {
   return thinkHtml + formatted;
 }
 
+export function resolveProfileForRole(
+  state: LmConnectionState,
+  role: "fast" | "deep"
+): AiProfile {
+  const cfg = state.config;
+  const targetId = role === "fast" ? cfg.fast_profile_id : cfg.deep_profile_id;
+  const found = cfg.profiles.find((p) => p.id === targetId);
+  if (found) return found;
+  if (cfg.profiles.length > 0) return cfg.profiles[0];
+  return {
+    id: "fallback",
+    name: "Local AI",
+    provider: "lm_studio",
+    base_url: cfg.lm_base_url,
+    api_key: "",
+    model: cfg.selected_model,
+    temperature: cfg.temperature,
+  };
+}
+
 export interface AiPanelCallbacks {
   getState: () => LmConnectionState;
   getAllNodes: () => TaxonNode[];
@@ -73,6 +98,7 @@ export interface AiPanelCallbacks {
     mrca: TaxonNode | null
   ) => void;
   onNavigateToNode: (node: TaxonNode) => void;
+  onComparisonTargetChanged: (target: TaxonNode | null, mrca: TaxonNode | null) => void;
 }
 
 export class AiPanel {
@@ -92,6 +118,9 @@ export class AiPanel {
   ) as HTMLButtonElement;
   private expandBtn = document.getElementById(
     "aiExpandBtn"
+  ) as HTMLButtonElement;
+  private simulateBtn = document.getElementById(
+    "aiSimulateSandboxBtn"
   ) as HTMLButtonElement;
   private offlineBanner = document.getElementById("aiOfflineBanner")!;
   private retryConnBtn = document.getElementById("aiRetryConnBtn")!;
@@ -143,6 +172,10 @@ export class AiPanel {
     });
   }
 
+  public getCompareTarget(): TaxonNode | null {
+    return this.compareTarget;
+  }
+
   public setNode(node: TaxonNode): void {
     const changed = this.currentNode?.pathKey !== node.pathKey;
     this.currentNode = node;
@@ -154,6 +187,7 @@ export class AiPanel {
       this.mrcaCard.classList.add("hidden");
       this.mrcaCard.innerHTML = "";
       this.callbacks.onHighlightComparison(null, null);
+      this.callbacks.onComparisonTargetChanged(null, null);
       if (!this.comparePicker.classList.contains("hidden")) {
         this.renderCompareSuggestions(this.compareSearchInput.value);
       }
@@ -165,17 +199,33 @@ export class AiPanel {
     this.syncControls();
   }
 
+  public async compareWith(target: TaxonNode): Promise<void> {
+    this.comparePicker.classList.remove("hidden");
+    await this.selectCompareTarget(target);
+  }
+
+  private hasProfileModel(role: "fast" | "deep"): boolean {
+    const state = this.callbacks.getState();
+    const prof = resolveProfileForRole(state, role);
+    const profStatus = state.profileStatuses[prof.id];
+    const isConnected = profStatus ? profStatus.connected : state.connected;
+    return isConnected && prof.model.trim().length > 0;
+  }
+
   private syncControls(): void {
     const state = this.callbacks.getState();
-    const hasModel = state.connected && state.config.selected_model.trim().length > 0;
+    const deepReady = this.hasProfileModel("deep");
+    const fastReady = this.hasProfileModel("fast");
+    const anyReady = deepReady || fastReady;
     const isTerminalSpecies =
       this.currentNode !== null && this.currentNode.rankIndex >= 8;
 
+    const deepProf = resolveProfileForRole(state, "deep");
     if (state.checking) {
       this.connBadge.textContent = "Checking...";
       this.connBadge.className = "ai-conn-badge checking";
-    } else if (hasModel) {
-      this.connBadge.textContent = state.config.selected_model;
+    } else if (anyReady) {
+      this.connBadge.textContent = deepProf.model || "Connected";
       this.connBadge.className = "ai-conn-badge online";
     } else if (state.connected) {
       this.connBadge.textContent = "No Model";
@@ -185,16 +235,14 @@ export class AiPanel {
       this.connBadge.className = "ai-conn-badge offline";
     }
 
-    this.offlineBanner.classList.toggle("hidden", state.connected && hasModel);
+    this.offlineBanner.classList.toggle("hidden", anyReady);
 
-    this.deepDiveBtn.disabled = !hasModel || this.isBusy || !this.currentNode;
-    // Compare Clades allows picking & local MRCA even offline, so enable if node exists
+    this.deepDiveBtn.disabled = !deepReady || this.isBusy || !this.currentNode;
     this.compareBtn.disabled = this.isBusy || !this.currentNode;
     this.expandBtn.disabled =
-      !hasModel || this.isBusy || !this.currentNode || isTerminalSpecies;
-    this.expandBtn.title = isTerminalSpecies
-      ? "Select a higher rank (Genus or above) to expand new descendant species"
-      : "Generate and persist 3-5 real descendant species via LM Studio";
+      !fastReady || this.isBusy || !this.currentNode || isTerminalSpecies;
+    this.simulateBtn.classList.toggle("hidden", !appState.sandbox.active);
+    this.simulateBtn.disabled = !fastReady || this.isBusy;
   }
 
   private bindEvents(): void {
@@ -219,6 +267,7 @@ export class AiPanel {
         this.compareSearchInput.focus();
       } else {
         this.callbacks.onHighlightComparison(null, null);
+        this.callbacks.onComparisonTargetChanged(null, null);
       }
     });
 
@@ -226,6 +275,7 @@ export class AiPanel {
       this.comparePicker.classList.add("hidden");
       this.compareTarget = null;
       this.callbacks.onHighlightComparison(null, null);
+      this.callbacks.onComparisonTargetChanged(null, null);
     });
 
     this.compareSearchInput.addEventListener("input", () => {
@@ -234,6 +284,10 @@ export class AiPanel {
 
     this.expandBtn.addEventListener("click", () => {
       void this.runExpandBranch();
+    });
+
+    this.simulateBtn.addEventListener("click", () => {
+      void this.runSimulateSandbox();
     });
 
     this.clearOutputBtn.addEventListener("click", () => {
@@ -252,7 +306,7 @@ export class AiPanel {
     this.streamBuffer = "";
     this.isBusy = true;
     this.outputLabel.textContent = label;
-    this.outputEl.innerHTML = `<div class="ai-thinking-live">Streaming from LM Studio...</div>`;
+    this.outputEl.innerHTML = `<div class="ai-thinking-live">Streaming from AI backend...</div>`;
     this.outputWrap.classList.remove("hidden");
     this.syncControls();
     return reqId;
@@ -261,8 +315,9 @@ export class AiPanel {
   private async runDeepDive(): Promise<void> {
     if (!this.currentNode) return;
     const state = this.callbacks.getState();
-    if (!state.connected || !state.config.selected_model) {
-      showToast("Connect LM Studio and select a model first.", "error");
+    const prof = resolveProfileForRole(state, "deep");
+    if (!prof.model.trim()) {
+      showToast("Connect an AI backend and select a Deep model first.", "error");
       return;
     }
 
@@ -271,13 +326,14 @@ export class AiPanel {
       .map((n) => `${n.rank}: ${n.name}`)
       .join(" → ");
 
-    const reqId = this.startStreamUi(`Deep Dive: ${node.name}`);
+    const reqId = this.startStreamUi(`Deep Dive (${prof.name}): ${node.name}`);
 
     try {
       await lmChatStream({
-        baseUrl: state.config.lm_base_url,
-        model: state.config.selected_model,
-        temperature: state.config.temperature,
+        baseUrl: prof.base_url,
+        apiKey: prof.api_key || undefined,
+        model: prof.model,
+        temperature: prof.temperature,
         requestId: reqId,
         messages: [
           {
@@ -362,6 +418,7 @@ export class AiPanel {
     this.compareTarget = target;
     const mrcaRes = findMrca(this.currentNode, target);
     this.callbacks.onHighlightComparison(target, mrcaRes.mrca);
+    this.callbacks.onComparisonTargetChanged(target, mrcaRes.mrca);
 
     const pathA = mrcaRes.pathAFromMrca.map((n) => n.name).join(" → ");
     const pathB = mrcaRes.pathBFromMrca.map((n) => n.name).join(" → ");
@@ -391,10 +448,11 @@ export class AiPanel {
     });
 
     const state = this.callbacks.getState();
-    if (!state.connected || !state.config.selected_model) {
+    const prof = resolveProfileForRole(state, "deep");
+    if (!this.hasProfileModel("deep")) {
       this.outputWrap.classList.remove("hidden");
       this.outputLabel.textContent = `MRCA: ${this.currentNode.name} vs ${target.name}`;
-      this.outputEl.innerHTML = `<p class="ai-muted">LM Studio is offline — local MRCA computed above. Connect LM Studio to stream a trait & divergence comparison.</p>`;
+      this.outputEl.innerHTML = `<p class="ai-muted">AI backend offline — local MRCA & Molecular alignment available. Connect an AI endpoint to stream comparative analysis.</p>`;
       return;
     }
 
@@ -411,9 +469,10 @@ export class AiPanel {
 
     try {
       await lmChatStream({
-        baseUrl: state.config.lm_base_url,
-        model: state.config.selected_model,
-        temperature: state.config.temperature,
+        baseUrl: prof.base_url,
+        apiKey: prof.api_key || undefined,
+        model: prof.model,
+        temperature: prof.temperature,
         requestId: reqId,
         messages: [
           {
@@ -453,8 +512,9 @@ export class AiPanel {
     }
 
     const state = this.callbacks.getState();
-    if (!state.connected || !state.config.selected_model) {
-      showToast("Connect LM Studio and select a model first.", "error");
+    const prof = resolveProfileForRole(state, "fast");
+    if (!this.hasProfileModel("fast")) {
+      showToast("Connect AI backend and select a Fast/Utility model first.", "error");
       return;
     }
 
@@ -469,16 +529,17 @@ export class AiPanel {
 
     try {
       const res = await lmExpandClade({
-        baseUrl: state.config.lm_base_url,
-        model: state.config.selected_model,
+        baseUrl: prof.base_url,
+        apiKey: prof.api_key || undefined,
+        model: prof.model,
         lineage: getLineagePayload(node),
         existingChildren: node.children.map((c) => c.name),
         existingSpecies,
-        temperature: Math.min(state.config.temperature, 0.5),
+        temperature: Math.min(prof.temperature, 0.5),
       });
 
       this.outputWrap.classList.remove("hidden");
-      this.outputLabel.textContent = `Expanded: ${node.name}`;
+      this.outputLabel.textContent = `Expanded (${prof.name}): ${node.name}`;
       const listHtml = res.added
         .map(
           (s) =>
@@ -491,7 +552,7 @@ export class AiPanel {
         .join("");
       this.outputEl.innerHTML = `<p>Added <strong>${res.added.length}</strong> new species under <strong>${escapeHtml(
         node.name
-      )}</strong> and saved to <code>custom_species.json</code>:</p>${listHtml}`;
+      )}</strong>:</p>${listHtml}`;
 
       showToast(
         `Added ${res.added.length} species under ${node.name}`,
@@ -508,6 +569,80 @@ export class AiPanel {
     } finally {
       this.isBusy = false;
       this.expandBtn.textContent = "Expand Branch";
+      this.syncControls();
+    }
+  }
+
+  private async runSimulateSandbox(): Promise<void> {
+    if (!appState.sandbox.active) return;
+    const state = this.callbacks.getState();
+    const prof = resolveProfileForRole(state, "fast");
+    if (!this.hasProfileModel("fast")) {
+      showToast("Select a connected Fast/Utility model in Settings first.", "error");
+      return;
+    }
+
+    const stats = computeSandboxStats(appState.root, appState.sandbox);
+    const prunedNames = Array.from(appState.sandbox.prunedPathKeys).map((k) =>
+      k.split("/").pop() || k
+    );
+    const cancelledNames = BIG_FIVE_EXTINCTIONS.filter((e) =>
+      appState.sandbox.cancelledExtinctionIds.has(e.id)
+    ).map((e) => `Spared ${e.name} (${e.mya} MYA)`);
+
+    const eventSummary =
+      [...cancelledNames, `${stats.lostSpecies} extant species pruned (${stats.lostPct}%)`]
+        .filter(Boolean)
+        .join("; ") || "Alternate macroevolutionary scenario";
+
+    this.isBusy = true;
+    this.simulateBtn.textContent = "Simulating...";
+    this.syncControls();
+
+    try {
+      const raw = await lmSimulateSandbox({
+        baseUrl: prof.base_url,
+        apiKey: prof.api_key || undefined,
+        model: prof.model,
+        temperature: Math.max(0.55, prof.temperature),
+        eventSummary,
+        prunedClades: prunedNames,
+        survivingSisters: stats.survivingSisters,
+      });
+
+      const placed = positionSpeculativeBranches(
+        this.callbacks.getAllNodes(),
+        raw.map((r, i) => ({
+          ...r,
+          id: `spec_${Date.now()}_${i}`,
+        }))
+      );
+      setSpeculativeBranches(placed);
+
+      this.outputWrap.classList.remove("hidden");
+      this.outputLabel.textContent = `Speculative Radiation (${placed.length} branches)`;
+      this.outputEl.innerHTML = placed
+        .map(
+          (sp) =>
+            `<div class="ai-bullet"><span class="spec-badge">SPECULATIVE</span> <strong><em>${escapeHtml(
+              sp.name
+            )}</em></strong> (${escapeHtml(sp.common)}) &rarr; from <strong>${escapeHtml(
+              sp.parent_clade
+            )}</strong> (~${sp.mya} MYA)<br/><small>${escapeHtml(
+              sp.fact
+            )} [${escapeHtml(sp.adaptations.join(", "))}]</small></div>`
+        )
+        .join("");
+
+      showToast(
+        `Simulated ${placed.length} speculative branches in volatile sandbox`,
+        "success"
+      );
+    } catch (err) {
+      showToast(`Sandbox simulation failed: ${String(err)}`, "error");
+    } finally {
+      this.isBusy = false;
+      this.simulateBtn.textContent = "Simulate Alternate Evolution";
       this.syncControls();
     }
   }

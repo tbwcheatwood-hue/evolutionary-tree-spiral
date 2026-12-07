@@ -1,18 +1,44 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AlignmentResult,
   AppConfig,
   ChatMessage,
+  ConservationResult,
   ExpandCladeResult,
+  FieldNote,
+  FossilResult,
   HealthCheckResult,
   LineageRank,
+  SilhouetteResult,
   SpeciesRecord,
+  TtsSpeakResult,
+  WorkspaceRecord,
 } from "../types";
 
 export const DEFAULT_CONFIG: AppConfig = {
   lm_base_url: "http://localhost:1234/v1",
   selected_model: "",
   temperature: 0.4,
+  profiles: [
+    {
+      id: "local-lmstudio",
+      name: "LM Studio (Local)",
+      provider: "lm_studio",
+      base_url: "http://localhost:1234/v1",
+      api_key: "",
+      model: "",
+      temperature: 0.4,
+    },
+  ],
+  fast_profile_id: "local-lmstudio",
+  deep_profile_id: "local-lmstudio",
+  tts: {
+    enabled: false,
+    base_url: "http://127.0.0.1:8768",
+    voice: "father_fox",
+    speed: 1.0,
+  },
 };
 
 export function isTauriRuntime(): boolean {
@@ -20,7 +46,7 @@ export function isTauriRuntime(): boolean {
 }
 
 export async function loadConfig(): Promise<AppConfig> {
-  if (!isTauriRuntime()) return { ...DEFAULT_CONFIG };
+  if (!isTauriRuntime()) return structuredClone(DEFAULT_CONFIG);
   return invoke<AppConfig>("load_config");
 }
 
@@ -41,7 +67,10 @@ export async function saveCustomSpecies(
   return invoke<SpeciesRecord[]>("save_custom_species", { species });
 }
 
-export async function lmHealthCheck(baseUrl: string): Promise<HealthCheckResult> {
+export async function lmHealthCheck(
+  baseUrl: string,
+  apiKey?: string
+): Promise<HealthCheckResult> {
   if (!isTauriRuntime()) {
     return {
       connected: false,
@@ -50,21 +79,26 @@ export async function lmHealthCheck(baseUrl: string): Promise<HealthCheckResult>
       endpoint: baseUrl,
     };
   }
-  return invoke<HealthCheckResult>("lm_health_check", { baseUrl });
+  return invoke<HealthCheckResult>("lm_health_check", {
+    baseUrl,
+    apiKey: apiKey ?? null,
+  });
 }
 
 export async function lmChatStream(params: {
   baseUrl: string;
+  apiKey?: string;
   model: string;
   messages: ChatMessage[];
   temperature: number;
   requestId: string;
 }): Promise<string> {
   if (!isTauriRuntime()) {
-    throw new Error("LM Studio IPC requires the Tauri desktop shell");
+    throw new Error("AI streaming requires the Tauri desktop shell");
   }
   return invoke<string>("lm_chat_stream", {
     baseUrl: params.baseUrl,
+    apiKey: params.apiKey ?? null,
     model: params.model,
     messages: params.messages,
     temperature: params.temperature,
@@ -74,6 +108,7 @@ export async function lmChatStream(params: {
 
 export async function lmExpandClade(params: {
   baseUrl: string;
+  apiKey?: string;
   model: string;
   lineage: LineageRank[];
   existingChildren: string[];
@@ -81,15 +116,218 @@ export async function lmExpandClade(params: {
   temperature: number;
 }): Promise<ExpandCladeResult> {
   if (!isTauriRuntime()) {
-    throw new Error("LM Studio IPC requires the Tauri desktop shell");
+    throw new Error("Clade expansion requires the Tauri desktop shell");
   }
   return invoke<ExpandCladeResult>("lm_expand_clade", {
     baseUrl: params.baseUrl,
+    apiKey: params.apiKey ?? null,
     model: params.model,
     lineage: params.lineage,
     existingChildren: params.existingChildren,
     existingSpecies: params.existingSpecies,
     temperature: params.temperature,
+  });
+}
+
+export interface SpeculativeTaxonDto {
+  name: string;
+  common: string;
+  parent_clade: string;
+  mya: number;
+  fact: string;
+  adaptations: string[];
+}
+
+export async function lmSimulateSandbox(params: {
+  baseUrl: string;
+  apiKey?: string;
+  model: string;
+  temperature: number;
+  eventSummary: string;
+  prunedClades: string[];
+  survivingSisters: string[];
+}): Promise<SpeculativeTaxonDto[]> {
+  if (!isTauriRuntime()) {
+    throw new Error("Sandbox simulation requires the Tauri desktop shell");
+  }
+  return invoke<SpeculativeTaxonDto[]>("lm_simulate_sandbox", {
+    baseUrl: params.baseUrl,
+    apiKey: params.apiKey ?? null,
+    model: params.model,
+    temperature: params.temperature,
+    eventSummary: params.eventSummary,
+    prunedClades: params.prunedClades,
+    survivingSisters: params.survivingSisters,
+  });
+}
+
+export async function getTaxonSilhouette(
+  taxon: string,
+  ancestors?: string[]
+): Promise<SilhouetteResult | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<SilhouetteResult>("get_taxon_silhouette", {
+    taxon,
+    ancestors: ancestors ?? null,
+  });
+}
+
+export async function resolveTaxonMetadata(
+  taxon: string
+): Promise<ConservationResult | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<ConservationResult>("resolve_taxon_metadata", { taxon });
+}
+
+export async function listCachedConservation(): Promise<ConservationResult[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ConservationResult[]>("list_cached_conservation");
+}
+
+export async function getFossilOccurrences(
+  taxonName: string
+): Promise<FossilResult> {
+  if (!isTauriRuntime()) {
+    return {
+      taxon_name: taxonName,
+      occurrences: [],
+      cached: false,
+      offline_fallback: true,
+    };
+  }
+  return invoke<FossilResult>("get_fossil_occurrences", { taxonName });
+}
+
+export async function compareMolecularMarkers(params: {
+  taxonA: string;
+  taxonB: string;
+  lineageA: string[];
+  lineageB: string[];
+  marker: string;
+  mrcaMya: number | null;
+}): Promise<AlignmentResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Molecular alignment requires the Tauri desktop shell");
+  }
+  return invoke<AlignmentResult>("compare_molecular_markers", {
+    taxonA: params.taxonA,
+    taxonB: params.taxonB,
+    lineageA: params.lineageA,
+    lineageB: params.lineageB,
+    marker: params.marker,
+    mrcaMya: params.mrcaMya,
+  });
+}
+
+export async function importFastaSequences(
+  fastaText: string,
+  marker: string
+): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  return invoke<number>("import_fasta_sequences", { fastaText, marker });
+}
+
+export async function ttsSpeak(params: {
+  baseUrl: string;
+  voice: string;
+  speed: number;
+  text: string;
+}): Promise<TtsSpeakResult> {
+  if (!isTauriRuntime()) {
+    return {
+      played: false,
+      backend: "none",
+      bytes: 0,
+      latency_ms: 0,
+      error: "Requires Tauri shell",
+    };
+  }
+  return invoke<TtsSpeakResult>("tts_speak", params);
+}
+
+export async function ttsStop(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("tts_stop");
+}
+
+export async function ttsTestVoice(params: {
+  baseUrl: string;
+  voice: string;
+  speed: number;
+}): Promise<TtsSpeakResult> {
+  if (!isTauriRuntime()) {
+    return {
+      played: false,
+      backend: "none",
+      bytes: 0,
+      latency_ms: 0,
+      error: "Requires Tauri shell",
+    };
+  }
+  return invoke<TtsSpeakResult>("tts_test_voice", params);
+}
+
+export async function listWorkspaces(): Promise<WorkspaceRecord[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<WorkspaceRecord[]>("list_workspaces");
+}
+
+export async function saveWorkspace(
+  id: string,
+  name: string,
+  stateJson: string
+): Promise<WorkspaceRecord> {
+  if (!isTauriRuntime()) {
+    return { id, name, state_json: stateJson, updated_at: Date.now() };
+  }
+  return invoke<WorkspaceRecord>("save_workspace", { id, name, stateJson });
+}
+
+export async function renameWorkspace(id: string, name: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("rename_workspace", { id, name });
+}
+
+export async function loadWorkspace(
+  id: string
+): Promise<WorkspaceRecord | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<WorkspaceRecord | null>("load_workspace", { id });
+}
+
+export async function deleteWorkspace(id: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("delete_workspace", { id });
+}
+
+export async function saveFieldNote(
+  workspaceId: string,
+  taxonId: string,
+  markdown: string
+): Promise<FieldNote> {
+  if (!isTauriRuntime()) {
+    return {
+      workspace_id: workspaceId,
+      taxon_id: taxonId,
+      markdown,
+      updated_at: Date.now(),
+    };
+  }
+  return invoke<FieldNote>("save_field_note", {
+    workspaceId,
+    taxonId,
+    markdown,
+  });
+}
+
+export async function loadFieldNote(
+  workspaceId: string,
+  taxonId: string
+): Promise<FieldNote | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<FieldNote | null>("load_field_note", {
+    workspaceId,
+    taxonId,
   });
 }
 

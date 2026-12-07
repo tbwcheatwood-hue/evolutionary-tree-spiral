@@ -15,7 +15,9 @@ export function buildTree(speciesList: SpeciesRecord[]): BuiltTree {
     pathKey: string,
     rankIndex: number,
     parent: TaxonNode | null,
-    extra: Partial<Pick<TaxonNode, "common" | "mya" | "fact" | "isCustom">> = {}
+    extra: Partial<
+      Pick<TaxonNode, "common" | "mya" | "fact" | "isCustom" | "extinct">
+    > = {}
   ): TaxonNode {
     return {
       id: nextId++,
@@ -33,6 +35,7 @@ export function buildTree(speciesList: SpeciesRecord[]): BuiltTree {
       color: "#a78bfa",
       isCustom: Boolean(extra.isCustom),
       hasCustom: Boolean(extra.isCustom),
+      extinct: Boolean(extra.extinct),
       x: 0,
       y: 0,
       radius: 1,
@@ -81,6 +84,7 @@ export function buildTree(speciesList: SpeciesRecord[]): BuiltTree {
                 mya: row.mya,
                 fact: row.fact,
                 isCustom: Boolean(row.isCustom),
+                extinct: Boolean(row.extinct),
               }
             : {}
         );
@@ -105,25 +109,26 @@ export function buildTree(speciesList: SpeciesRecord[]): BuiltTree {
     let sum = 0;
     let maxMya = 0;
     let anyCustom = node.isCustom;
+    let allChildrenExtinct = true;
 
     for (const c of node.children) {
       finalizeStats(c, col);
       sum += c.speciesCount;
       if (c.mya !== null && c.mya > maxMya) maxMya = c.mya;
       if (c.hasCustom) anyCustom = true;
+      if (!c.extinct) allChildrenExtinct = false;
     }
 
     node.speciesCount = sum;
     node.hasCustom = anyCustom;
+    node.extinct = allChildrenExtinct && node.children.length > 0;
 
     if (node.mya === null) {
       const rankBump = (8 - node.rankIndex) * 45;
       node.mya = Math.min(3700, Math.round(maxMya + rankBump));
     }
     if (!node.fact) {
-      node.fact = `Taxonomic ${node.rank.toLowerCase()} containing ${node.speciesCount} ${
-        node.speciesCount === 1 ? "species" : "species"
-      } in this explorer across ${node.children.length} ${
+      node.fact = `Taxonomic ${node.rank.toLowerCase()} containing ${node.speciesCount} species in this explorer across ${node.children.length} ${
         node.children.length === 1 ? "branch" : "branches"
       }.`;
     }
@@ -175,4 +180,15 @@ export function findNodeByPathKey(
   pathKey: string
 ): TaxonNode | undefined {
   return allNodes.find((n) => n.pathKey === pathKey);
+}
+
+export function findNodeByName(
+  allNodes: TaxonNode[],
+  name: string
+): TaxonNode | undefined {
+  const target = name.trim().toLowerCase();
+  return (
+    allNodes.find((n) => n.name.toLowerCase() === target) ??
+    allNodes.find((n) => n.common.toLowerCase() === target)
+  );
 }
